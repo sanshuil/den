@@ -51,7 +51,24 @@ den restore --session <id> --all
 den clean <id> | --older 3d | --ended
 den gc
 den check-delete <paths…>    # 只判断不删，输出 JSON
+den explain "<command>"      # 看 hook 会怎么处理一条命令
 ```
+
+## 命令解析（参考 dcg）
+
+PreToolUse 不是对整条命令跑正则，而是先把命令解析一遍，只检查真正会被执行的部分：
+
+1. **快速过滤**：命令里没有 rm、git、find、python、`<<`、`$(` 这类关键字，就直接放行，耗时约 2ms
+2. **词法分析**：识别引号、转义、注释、`; && || | &`、重定向、heredoc / here-string、`$(…)` 和反引号
+3. **剥掉包装层**：去掉环境变量赋值和 `env`、`command`、`nohup`、`time`、`nice`、`timeout`、`sudo`/`doas` 这些前缀，再看真正执行的是什么命令；同时记下是否用了 sudo、是否改了 PATH（这两种情况下 shim 拦不到）
+4. **规则先查白名单再查黑名单**：比如 `git checkout -b` 放行，`git checkout -- .` 才拦；`git restore --staged` 放行，加了 `--worktree` 就拦；`git push --force-with-lease` 放行
+5. **递归**：进入 `bash -c`、`eval`、`$(…)`、反引号、喂给 shell 的 heredoc、`xargs <cmd>`，最多 4 层
+6. **内联脚本**：`python -c`、`node -e`、`perl -e`、`ruby -e`、`php -r`、`osascript -e`，以及 `python3 - <<PY` 这种 heredoc，只查原生删除 API（`shutil.rmtree`、`os.remove`、`fs.rmSync`、`FileUtils.rm_rf` 等），先去掉注释再查。用 `os.system("rm …")` 或 `subprocess` 调 rm 的会走 PATH，交给 shim 处理
+7. **兜底**：遇到没闭合的引号或 heredoc，或者命令超过 64KB，就退回粗粒度正则
+
+所以 `echo "git reset --hard"`、`git commit -m '…find -delete…'`、写进文件的 heredoc 都不会误报。
+
+和 dcg 的区别：`rm`、`git clean` 这些走 PATH 的删除 den 不在 hook 里拦，而是交给 shim，因为 shim 知道这个文件是不是本 session 创建的。hook 只管 shim 看不到的那部分，所以规则集比 dcg 小得多。想要更全的（数据库、k8s、云资源这些包），可以和 dcg 一起装。
 
 ## 每个 session 一个文件夹
 

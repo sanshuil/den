@@ -14,11 +14,9 @@
 use crate::session::{self, DeleteLog, Session, append_jsonl};
 use crate::util::{canon, den_home, now};
 use anyhow::{Context, Result, bail};
-use regex::Regex;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 pub fn run(agent: &str) -> i32 {
     if agent != "claude" {
@@ -190,66 +188,6 @@ fn session_end(sid: &str) -> Result<Option<Value>> {
 
 // ---------------------------------------------------------------- commands
 
-/// Absolute paths to guarded binaries bypass the PATH shim.
-static ABS_BIN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(^|[\s;&|(`'"])(?:/usr/local/bin/|/opt/homebrew/bin/|/usr/bin/|/bin/)(rm|rmdir|unlink|git|mktemp)\b"#,
-    )
-    .unwrap()
-});
-
-/// Deletes the shim cannot see, with a human label.
-static OPAQUE: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
-    [
-        (r"\bfind\b[^;&|]*\s-delete\b", "find -delete"),
-        (
-            r"\bsudo\b(\s+-\S+)*\s+(\S*/)?(rm|rmdir|unlink|find|git\s+clean)\b",
-            "sudo delete (sudo resets PATH)",
-        ),
-        (r"\brsync\b[^;&|]*\s--delete", "rsync --delete"),
-        (
-            r"\b(python3?|node|perl|ruby|bun|deno|osascript)\b[\s\S]*(os\.remove|os\.unlink|os\.rmdir|shutil\.rmtree|\.unlink\(|\.rmtree\(|rmSync|unlinkSync|rmdirSync|fs\.rm\b|fs\.promises\.rm|unlink\s*\(|FileUtils\.rm|rm_r?f?\b|delete\s+(file|folder))",
-            "file deletion inside a script",
-        ),
-        (r"\bgit\b[^;&|]*\breset\b[^;&|]*--hard\b", "git reset --hard"),
-        (r"\bgit\b[^;&|]*\bcheckout\b[^;&|]*\s(--\s+)?\.(\s|$)", "git checkout . (discards changes)"),
-        (r"\bgit\b[^;&|]*\brestore\b[^;&|]*", "git restore (discards changes)"),
-        (r"\bgit\b[^;&|]*\bstash\s+(drop|clear)\b", "git stash drop/clear"),
-        (r"\btrash\b\s+\S", "trash command"),
-    ]
-    .into_iter()
-    .map(|(r, l)| (Regex::new(r).unwrap(), l))
-    .collect()
-});
-
-pub struct Analysis {
-    pub rewritten: Option<String>,
-    pub opaque: Vec<&'static str>,
-}
-
-pub fn analyze(cmd: &str, rewrite: bool) -> Analysis {
-    let rewritten = if rewrite && ABS_BIN.is_match(cmd) {
-        Some(ABS_BIN.replace_all(cmd, "$1$2").into_owned())
-    } else {
-        None
-    };
-    let mut opaque: Vec<&'static str> = OPAQUE
-        .iter()
-        .filter(|(r, l)| match r.find(cmd) {
-            // `git restore --staged x` only unstages; it discards nothing
-            Some(m) if l.starts_with("git restore") => {
-                let seg = m.as_str();
-                !seg.contains("--staged") || seg.contains("--worktree") || seg.contains(" -W")
-            }
-            Some(_) => true,
-            None => false,
-        })
-        .map(|(_, l)| *l)
-        .collect();
-    opaque.dedup();
-    Analysis { rewritten, opaque }
-}
-
 fn pre_tool_use(v: &Value, sid: &str, cwd: &Path) -> Result<Option<Value>> {
     if v["tool_name"].as_str() != Some("Bash") {
         return Ok(None);
@@ -259,7 +197,8 @@ fn pre_tool_use(v: &Value, sid: &str, cwd: &Path) -> Result<Option<Value>> {
     };
     let s = ensure_session(sid, cwd)?;
     let cfg = crate::config::load(Some(Path::new(&s.meta.cwd)))?;
-    let a = analyze(cmd, cfg.hook.rewrite);
+    let a = crate::analyze::analyze(cmd, cfg.hook.rewrite);
+    let labels: Vec<&str> = a.findings.iter().map(|f| f.label).collect();
     let mut out = serde_json::Map::new();
     out.insert("hookEventName".into(), "PreToolUse".into());
     let mut reasons = Vec::new();
@@ -269,13 +208,13 @@ fn pre_tool_use(v: &Value, sid: &str, cwd: &Path) -> Result<Option<Value>> {
         out.insert("updatedInput".into(), input);
         reasons.push("den: absolute rm/git path rewritten so the delete guard applies".to_string());
     }
-    if !a.opaque.is_empty() && cfg.hook.opaque != "allow" {
+    if !a.findings.is_empty() && cfg.hook.opaque != "allow" {
         let decision = cfg.hook.opaque.as_str(); // ask | deny
         out.insert("permissionDecision".into(), decision.into());
         reasons.push(format!(
             "den [{}]: this command can delete or discard files outside den's guard ({}). {}",
             s.meta.id,
-            a.opaque.join(", "),
+            labels.join("; "),
             if decision == "deny" {
                 "Blocked by policy; ask the user to run it, or use plain `rm` so den can trash it."
             } else {
@@ -288,7 +227,7 @@ fn pre_tool_use(v: &Value, sid: &str, cwd: &Path) -> Result<Option<Value>> {
                 time: now(),
                 cmd: cmd.chars().take(300).collect(),
                 targets: vec![],
-                class: "opaque".into(),
+                class: a.findings.iter().map(|f| f.rule).collect::<Vec<_>>().join(","),
                 action: decision.into(),
                 result: format!("hook_{decision}"),
             },
@@ -385,46 +324,4 @@ pub fn install_claude(settings: &Path, uninstall: bool) -> Result<String> {
     std::fs::write(&tmp, serde_json::to_string_pretty(&root)? + "\n")?;
     std::fs::rename(&tmp, settings)?;
     Ok(den.display().to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::analyze;
-
-    #[test]
-    fn rewrites_absolute_paths() {
-        let a = analyze("/bin/rm -rf x && cd y; /usr/bin/git clean -fd", true);
-        assert_eq!(a.rewritten.as_deref(), Some("rm -rf x && cd y; git clean -fd"));
-        assert!(analyze("rm x", true).rewritten.is_none());
-        assert!(analyze("ls /binary/rm", true).rewritten.is_none());
-        assert!(analyze("/bin/rm x", false).rewritten.is_none());
-    }
-
-    #[test]
-    fn flags_opaque_deletes() {
-        for c in [
-            "find . -name '*.tmp' -delete",
-            "sudo rm -rf build",
-            "python3 -c 'import shutil; shutil.rmtree(\"out\")'",
-            "node -e \"require('fs').rmSync('x',{recursive:true})\"",
-            "rsync -a --delete src/ dst/",
-            "git reset --hard HEAD~1",
-            "git checkout -- .",
-            "git restore src/main.rs",
-            "git stash drop",
-        ] {
-            assert!(!analyze(c, true).opaque.is_empty(), "{c}");
-        }
-        for c in [
-            "rm -rf build",
-            "find . -name '*.rs'",
-            "git restore --staged x",
-            "python3 script.py",
-            "git status",
-            "git checkout main",
-            "xargs rm < list",
-        ] {
-            assert!(analyze(c, true).opaque.is_empty(), "{c}");
-        }
-    }
 }

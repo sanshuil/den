@@ -1,7 +1,10 @@
+mod analyze;
 mod classify;
 mod cmd;
 mod config;
 mod hook;
+mod inline;
+mod lex;
 mod session;
 mod shim;
 mod util;
@@ -89,6 +92,11 @@ enum Cmd {
     },
     /// End a session started with `den env`
     End { id: String },
+    /// Show how the hook would treat a shell command (rewrite / findings)
+    Explain {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 fn main() {
@@ -131,6 +139,26 @@ fn main() {
         Cmd::Hook { agent } => Ok(hook::run(&agent)),
         Cmd::Env { name, id } => cmd::env(name, id).map(|_| 0),
         Cmd::End { id } => cmd::end(&id).map(|_| 0),
+        Cmd::Explain { command } => {
+            let c = command.join(" ");
+            let a = analyze::analyze(&c, true);
+            println!("command:   {c}");
+            if let Some(r) = &a.rewritten {
+                println!("rewrite:   {r}");
+            }
+            if a.findings.is_empty() {
+                println!("decision:  allow (deletes via rm / git clean are still checked by the shim)");
+            } else {
+                println!("decision:  ask (hook.opaque)");
+                for f in &a.findings {
+                    println!("  [{}] {}\n      in: {}", f.rule, f.label, f.snippet);
+                }
+            }
+            if a.incomplete {
+                println!("note:      command was not fully parsed (unterminated quote/heredoc); coarse fallback used");
+            }
+            Ok(if a.findings.is_empty() { 0 } else { 2 })
+        }
     };
     match res {
         Ok(c) => std::process::exit(c),
