@@ -14,6 +14,16 @@ pub struct Meta {
     pub start: f64,
     pub end: Option<f64>,
     pub exit_code: Option<i32>,
+    /// "run" (den run) or the agent whose hooks created it, e.g. "claude"
+    #[serde(default = "default_source")]
+    pub source: String,
+    /// the agent's own session id (Claude Code session_id), if known
+    #[serde(default)]
+    pub agent_session: Option<String>,
+}
+
+fn default_source() -> String {
+    "run".into()
 }
 
 impl Meta {
@@ -113,6 +123,17 @@ fn sanitize(name: &str) -> String {
 }
 
 pub fn create(name: &str, cmd: &[String], cwd: &Path) -> Result<Session> {
+    create_with(name, cmd, cwd, "run", None, std::process::id())
+}
+
+pub fn create_with(
+    name: &str,
+    cmd: &[String],
+    cwd: &Path,
+    source: &str,
+    agent_session: Option<&str>,
+    pid: u32,
+) -> Result<Session> {
     let root = sessions_dir();
     std::fs::create_dir_all(&root)?;
     let start = now();
@@ -123,7 +144,13 @@ pub fn create(name: &str, cmd: &[String], cwd: &Path) -> Result<Session> {
             .wrapping_mul(2654435761)
             .wrapping_add((start.fract() * 1e9) as u64)
             .wrapping_add(attempt as u64 * 7919);
-        let id = format!("{stamp}-{name}-{:04x}", rnd & 0xffff);
+        let id = match agent_session {
+            Some(a) if attempt == 0 => format!(
+                "{stamp}-{name}-{}",
+                a.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>()
+            ),
+            _ => format!("{stamp}-{name}-{:04x}", rnd & 0xffff),
+        };
         let dir = root.join(&id);
         match std::fs::create_dir(&dir) {
             Ok(()) => {
@@ -135,10 +162,12 @@ pub fn create(name: &str, cmd: &[String], cwd: &Path) -> Result<Session> {
                         name: name.clone(),
                         cmd: cmd.to_vec(),
                         cwd: cwd.display().to_string(),
-                        pid: std::process::id(),
+                        pid,
                         start,
                         end: None,
                         exit_code: None,
+                        source: source.into(),
+                        agent_session: agent_session.map(String::from),
                     },
                 };
                 s.save()?;
@@ -178,4 +207,17 @@ pub fn find(q: &str) -> Result<Session> {
         1 => Ok(hits.into_iter().next().unwrap()),
         n => bail!("{n} sessions match {q:?}, be more specific"),
     }
+}
+
+/// Session previously created for this agent session id (e.g. on resume).
+pub fn find_agent(source: &str, agent_session: &str) -> Option<Session> {
+    all()
+        .into_iter()
+        .rev()
+        .find(|s| s.meta.source == source && s.meta.agent_session.as_deref() == Some(agent_session))
+}
+
+/// Session by den id, or None.
+pub fn by_id(id: &str) -> Option<Session> {
+    Session::load(&sessions_dir().join(id)).ok()
 }

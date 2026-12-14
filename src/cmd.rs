@@ -23,7 +23,7 @@ pub fn ensure_shims() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn created_files(project: &Path, start: f64, skip: &Path) -> Vec<String> {
+pub fn created_files(project: &Path, start: f64, skip: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let walker = ignore::WalkBuilder::new(project)
         .hidden(false)
@@ -130,12 +130,12 @@ fn counts(s: &Session) -> (usize, usize, usize) {
     let logs = s.delete_logs();
     let blocked = logs
         .iter()
-        .filter(|l| l.result == "deny" || l.result == "confirm_refused")
+        .filter(|l| matches!(l.result.as_str(), "deny" | "confirm_refused" | "hook_deny"))
         .count();
     (s.created().len(), s.trash_entries().len(), blocked)
 }
 
-fn summary(s: &Session, created: &[String]) {
+pub fn summary(s: &Session, created: &[String]) {
     let (_, trashed, blocked) = counts(s);
     let dur = s.meta.end.unwrap_or_else(now) - s.meta.start;
     eprintln!(
@@ -174,9 +174,13 @@ pub fn ls() -> Result<()> {
         } else if s.meta.end.is_none() {
             "crashed".to_string()
         } else {
-            format!("exit {}", s.meta.exit_code.unwrap_or(-1))
+            match s.meta.exit_code {
+                Some(c) => format!("exit {c}"),
+                None => "ended".to_string(),
+            }
         };
         let proj = s.meta.cwd.replacen(&home, "~", 1);
+        let proj = if s.meta.source == "run" { proj } else { format!("{proj}  [{}]", s.meta.source) };
         println!(
             "{:<34} {:<8} {:>6} {:>8} {:>5} {:>7} {:>7}  {}",
             s.meta.id,
@@ -407,7 +411,62 @@ pub fn init() -> Result<()> {
     }
     let shims = ensure_shims()?;
     println!("shims: {}", shims.display());
-    println!("\nusage:  den run -- claude      (or codex, kiro-cli, aider …)");
-    println!("        den ls | den show last | den restore <path> | den gc");
+    Ok(())
+}
+
+pub fn init_agent(agent: &str, project: bool, uninstall: bool) -> Result<()> {
+    if agent != "claude" {
+        bail!("unsupported agent {agent:?}; supported: claude (others: use `den run -- <agent>`)");
+    }
+    if !uninstall {
+        init()?;
+    }
+    let settings = if project {
+        canon(&std::env::current_dir()?).join(".claude/settings.local.json")
+    } else {
+        home_dir().join(".claude/settings.json")
+    };
+    let den = crate::hook::install_claude(&settings, uninstall)?;
+    if uninstall {
+        println!("removed den hooks from {}", settings.display());
+    } else {
+        println!("installed den hooks in {}", settings.display());
+        println!("  SessionStart / PreToolUse(Bash) / SessionEnd → {den} hook claude");
+        println!("  backup: {}", settings.with_extension("json.den-bak").display());
+        println!("\nJust run `claude` as usual. Every Claude Code session gets its own den folder:");
+        println!("  den ls | den show last | den restore <path>");
+    }
+    Ok(())
+}
+
+/// Print shell exports that put the current shell into a (new) den session.
+/// For launchers that can't use hooks:  eval "$(den env --name my-agent)"
+pub fn env(name: Option<String>, id: Option<String>) -> Result<()> {
+    let s = match id {
+        Some(q) => session::find(&q)?,
+        None => {
+            let cwd = canon(&std::env::current_dir()?);
+            let n = name.unwrap_or_else(|| "shell".into());
+            session::create_with(&n, std::slice::from_ref(&n), &cwd, "env", None, unsafe {
+                libc::getppid() as u32
+            })?
+        }
+    };
+    print!("{}", crate::hook::env_script(&s)?);
+    eprintln!("den: session {} (close it with: den end {})", s.meta.id, s.meta.id);
+    Ok(())
+}
+
+/// Close a session started with `den env` (records new files, prints summary).
+pub fn end(q: &str) -> Result<()> {
+    let mut s = session::find(q)?;
+    if s.meta.end.is_some() {
+        bail!("session {} already ended", s.meta.id);
+    }
+    let created = created_files(Path::new(&s.meta.cwd), s.meta.start, &den_home());
+    std::fs::write(s.dir.join("created.txt"), created.join("\n"))?;
+    s.meta.end = Some(now());
+    s.save()?;
+    summary(&s, &created);
     Ok(())
 }

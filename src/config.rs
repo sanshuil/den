@@ -36,6 +36,26 @@ impl Action {
 pub struct Config {
     pub tmp: TmpCfg,
     pub delete: DeleteCfg,
+    pub hook: HookCfg,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HookCfg {
+    /// deletes the shim cannot see (find -delete, python os.remove, sudo rm …):
+    /// "ask" (agent's own permission prompt) | "deny" | "allow"
+    pub opaque: String,
+    /// rewrite absolute /bin/rm, /usr/bin/git … to bare names so the shim sees them
+    pub rewrite: bool,
+}
+
+impl Default for HookCfg {
+    fn default() -> Self {
+        HookCfg {
+            opaque: "ask".into(),
+            rewrite: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,6 +135,14 @@ confirm_timeout = "60s"
 # deleting these paths themselves is always denied (plus /, $HOME, the project
 # root and its ancestors, any .git directory, and den's own data)
 protected = ["~", "/", "~/Desktop", "~/Documents", "~/Downloads", "~/project", "~/Project", "~/.ssh", "~/.config"]
+
+[hook]
+# agent hooks (den init --agent claude)
+# deletes the shim can't see (find -delete, python os.remove, sudo rm, rsync --delete):
+# "ask" = the agent's own permission prompt | "deny" | "allow"
+opaque = "ask"
+# rewrite absolute /bin/rm, /usr/bin/git … to bare names so the shim catches them
+rewrite = true
 "#;
 
 pub fn global_path() -> PathBuf {
@@ -155,5 +183,8 @@ pub fn load(project: Option<&Path>) -> Result<Config> {
     let cfg: Config = toml::from_str(&s).context("invalid den config")?;
     crate::util::parse_duration(&cfg.tmp.expire)?;
     crate::util::parse_duration(&cfg.delete.confirm_timeout)?;
+    if !["ask", "deny", "allow"].contains(&cfg.hook.opaque.as_str()) {
+        anyhow::bail!("hook.opaque must be ask | deny | allow");
+    }
     Ok(cfg)
 }

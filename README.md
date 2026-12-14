@@ -2,40 +2,55 @@
 
 给 AI agent（Claude Code、Codex、Kiro、aider……）用的 **session 临时目录 + 删除守卫**。
 
-和 rtk 的路子一样：一个 Rust 单文件二进制，包在 agent 外面跑，agent 本身一行都不用改。
+和 rtk 的路子一样：一个 Rust 单文件二进制，通过 `den init --agent claude` 装进 agent 自己的 hook，agent 本身一行都不用改。没有 hook 的 agent 用 `den run -- <agent>` 包一层。
 
 解决两件事：
 
 1. **临时文件乱**：每个 session 一个独立文件夹，`TMPDIR` 指过去。结束时报告这次在项目里新建了哪些文件，按 session 查看、清理、过期回收。
 2. **删除要有强提示**：session 里的 `rm` / `rmdir` / `unlink` / `git clean` 都会先判断删的是什么，再按配置放行、进回收站、弹 macOS 系统对话框确认，或者直接拒绝。
 
-## 安装
+## 接入方式（和 rtk 一样，装进 agent 的 hook）
 
 ```bash
 cargo install --path .
-den init        # 写默认配置 ~/.config/den/config.toml，装 shim 到 ~/.den/shims
+den init --agent claude        # 写进 ~/.claude/settings.json（会先备份），--project 只装到当前项目
 ```
 
-## 用法
+装好后照常敲 `claude`，每个 Claude Code session 会自动得到自己的 den 文件夹。den 用到三个 hook：
+
+| hook | den 做什么 |
+|---|---|
+| SessionStart | 按 Claude 的 session_id 建好（或在 resume 时复用）session 文件夹，通过 `CLAUDE_ENV_FILE` 把 `TMPDIR` 和 shim 的 PATH 注入给 Bash 工具，并在上下文里提醒模型临时文件放到 `$TMPDIR` |
+| PreToolUse(Bash) | 把 `/bin/rm`、`/usr/bin/git` 这类绝对路径改写成 `rm`/`git`，让 shim 能拦到；shim 看不到的删除（`find -delete`、`sudo rm`、`python os.remove`、`rsync --delete`、`git reset --hard`、`git checkout .`、`git restore`、`git stash drop`）交给 Claude Code 自己的确认框（`hook.opaque = "ask"`，也可以设成 deny） |
+| SessionEnd | 统计这次在项目里新建的文件，关闭 session，打印总结，清掉过期的 session |
+
+hook 内部出错时不会挡住 agent，真正的拦截靠 shim 来兜底，shim 一律按拒绝处理。和 rtk 一起用也没问题，两个 PreToolUse hook 各自独立。
+
+卸载：`den init --agent claude --uninstall`
+
+**其他 agent**（Codex、aider、Kiro CLI……）暂时没有 hook 适配，先用包装的方式：
 
 ```bash
-den run -- claude            # 任何命令都行：codex / kiro-cli chat / aider …
-den ls                       # 所有 session：状态、tmp 大小、新建文件数、回收、拦截
+den run -- codex
+```
+
+**由别的程序启动的 agent**（比如 Alma 内置的 coder）：
+
+```bash
+eval "$(den env --name alma)"    # 当前 shell 进入一个新 session
+den end <id>                     # 结束并出总结
+```
+
+## 日常命令
+
+```bash
+den ls                       # 所有 session：来源、状态、tmp 大小、新建文件数、回收数、拦截数
 den show last                # 某个 session 的详情（id、id 前缀/后缀、last）
-den restore path/to/file     # 从回收站恢复（找最近一次）
+den restore path/to/file     # 从回收站恢复（找最近的那次）
 den restore --session <id> --all
 den clean <id> | --older 3d | --ended
-den gc                       # 清掉过期的 session（每次 den run 也会顺手跑）
-den check-delete <paths…>    # 只判断不删，输出 JSON；给 agent hook 用，exit 0=放行 2=不放行
-```
-
-session 结束时会打印：
-
-```
-den: session 20261215-000941-claude-5c4d ended (12m) · tmp 3.2M · 4 new file(s) in project · 1 trashed · 2 blocked
-  + notes_v2.md
-  + test_tmp.py
-den: details: den show 20261215-000941-claude-5c4d
+den gc
+den check-delete <paths…>    # 只判断不删，输出 JSON
 ```
 
 ## 每个 session 一个文件夹
@@ -50,6 +65,7 @@ den: details: den show 20261215-000941-claude-5c4d
       trash.jsonl      回收记录
       deletes.log      每一次删除判定（jsonl）
       created.txt      session 期间项目里新建的文件
+      env.sh           进入这个 session 的 export 语句（hook 用）
   shims/               rm rmdir unlink git mktemp → den
 ```
 
@@ -92,11 +108,11 @@ protected = ["~", "/", "~/Desktop", "~/Documents", "~/Downloads", "~/project", "
 
 ## 局限
 
-- 只拦截通过 PATH 调用的 shell 删除命令。写绝对路径的 `/bin/rm`、Python 的 `os.remove`、agent 自带的删除工具都会绕过它。
+- shim 只拦得到通过 PATH 调用的删除命令。装了 hook 的 agent 会补上绝对路径和常见的脚本删除写法，但用正则识别总会有漏网的，比如把 base64 编码过的脚本交给解释器去跑。
 - `created` 靠文件的创建时间（birthtime）判断。session 期间你自己手动新建的文件，也会被算成 session 产生的。
 - macOS 自带的 `mktemp` 不读 `TMPDIR`，所以 den 也接管了 `mktemp`，自动补上 `-p $TMPDIR`。
 
 ## 后续
 
-- agent hook 适配：在 Claude Code / Kiro 的 PreToolUse 里调用 `den check-delete`，规则和 shim 共用一份。
-- `--strict`：底层套 nono / sandbox-runtime，让已有文件在系统层面就不可删。
+- 更多 agent 的 hook 适配：Codex、Kiro、Cursor、Gemini CLI
+- `--strict`：底层套 nono / sandbox-runtime，让已有文件在系统层面就不可删

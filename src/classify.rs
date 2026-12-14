@@ -74,6 +74,16 @@ impl Ctx {
         } else {
             f64::INFINITY
         };
+        Ctx::build(session, session_dir, project, cwd, start)
+    }
+
+    fn build(
+        session: Option<String>,
+        session_dir: Option<PathBuf>,
+        project: PathBuf,
+        cwd: PathBuf,
+        start: f64,
+    ) -> Result<Ctx> {
         let tmp = session_dir.as_ref().map(|d| canon(&d.join("tmp")));
         let cfg = config::load(Some(&project))?;
         let protected = cfg

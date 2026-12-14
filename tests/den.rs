@@ -274,3 +274,149 @@ fn bad_config_fails_closed() {
     assert!(s(&o.stdout).contains("code=1"), "{}", s(&o.stderr));
     assert!(e.proj.join("n").exists());
 }
+
+// ------------------------------------------------------------------ hooks
+
+fn hook(e: &Env, input: serde_json::Value, env_file: Option<&Path>) -> Output {
+    use std::io::Write;
+    let mut c = e.cmd(&["hook", "claude"]);
+    if let Some(f) = env_file {
+        c.env("CLAUDE_ENV_FILE", f);
+    }
+    let mut ch = c
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    ch.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+    ch.wait_with_output().unwrap()
+}
+
+fn ev(e: &Env, event: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "session_id": "11112222-aaaa-bbbb-cccc-0123456789ab",
+        "cwd": e.proj,
+        "hook_event_name": event,
+    });
+    for (k, val) in extra.as_object().unwrap() {
+        v[k] = val.clone();
+    }
+    v
+}
+
+#[test]
+fn hook_session_lifecycle() {
+    let e = Env::new();
+    let envf = e.root.join("claude-env.sh");
+    let o = hook(&e, ev(&e, "SessionStart", serde_json::json!({"source": "startup"})), Some(&envf));
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    let out: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(out["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("$TMPDIR"));
+    let sd = e.session_dir();
+    assert!(sd.file_name().unwrap().to_string_lossy().contains("-claude-11112222"));
+    let envs = std::fs::read_to_string(&envf).unwrap();
+    assert!(envs.contains("export DEN_SESSION=") && envs.contains("/shims"));
+
+    // simulate Claude's Bash tool: source the env file, then act
+    let script = format!(
+        ". {}; echo t > $TMPDIR/scratch; echo n > notes_v2.md; rm notes_v2.md; echo a=$?; rm old.txt; echo b=$?; echo k > keep.md",
+        envf.display()
+    );
+    let o = Command::new("bash")
+        .args(["-c", &script])
+        .current_dir(&e.proj)
+        .env("DEN_HOME", &e.home)
+        .env("DEN_CONFIG", e.root.join("global.toml"))
+        .env("DEN_CONFIRM", "no")
+        .output()
+        .unwrap();
+    let so = s(&o.stdout);
+    assert!(so.contains("a=0") && so.contains("b=1"), "{so} {}", s(&o.stderr));
+    assert!(sd.join("tmp/scratch").exists());
+    assert!(e.proj.join("old.txt").exists());
+
+    // resume reuses the same folder
+    hook(&e, ev(&e, "SessionStart", serde_json::json!({"source": "resume"})), None);
+    assert_eq!(std::fs::read_dir(e.home.join("sessions")).unwrap().count(), 1);
+
+    let o = hook(&e, ev(&e, "SessionEnd", serde_json::json!({"reason": "exit"})), None);
+    assert!(s(&o.stderr).contains("1 trashed · 1 blocked"), "{}", s(&o.stderr));
+    let created = std::fs::read_to_string(sd.join("created.txt")).unwrap();
+    assert_eq!(created.trim(), "keep.md");
+    let ls = s(&e.den(&["ls"]).stdout);
+    assert!(ls.contains("[claude]"), "{ls}");
+}
+
+#[test]
+fn hook_pre_tool_use_rewrites_and_asks() {
+    let e = Env::new();
+    let bash = |c: &str| ev(&e, "PreToolUse", serde_json::json!({"tool_name": "Bash", "tool_input": {"command": c, "description": "d"}}));
+
+    let o = hook(&e, bash("/bin/rm -f old.txt"), None);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let h = &v["hookSpecificOutput"];
+    assert_eq!(h["updatedInput"]["command"], "rm -f old.txt");
+    assert_eq!(h["updatedInput"]["description"], "d");
+    assert!(h.get("permissionDecision").is_none());
+
+    let o = hook(&e, bash("find . -name '*.log' -delete"), None);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask");
+
+    let o = hook(&e, bash("ls -la && cargo test"), None);
+    assert!(o.status.success() && o.stdout.is_empty());
+
+    let o = hook(&e, ev(&e, "PreToolUse", serde_json::json!({"tool_name": "Write", "tool_input": {"file_path": "x"}})), None);
+    assert!(o.stdout.is_empty());
+
+    std::fs::write(e.proj.join(".den.toml"), "[hook]\nopaque = \"deny\"\n").unwrap();
+    let o = hook(&e, bash("git reset --hard"), None);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+#[test]
+fn hook_never_breaks_agent_on_bad_input() {
+    let e = Env::new();
+    let o = hook(&e, serde_json::json!({"nope": 1}), None);
+    assert!(o.status.success() && o.stdout.is_empty());
+}
+
+#[test]
+fn init_agent_claude_merges_settings() {
+    let e = Env::new();
+    let fake_home = e.root.join("fakehome");
+    std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    let settings = fake_home.join(".claude/settings.json");
+    std::fs::write(&settings, r#"{"model":"x","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}}"#).unwrap();
+    let run = |args: &[&str]| e.cmd(args).env("HOME", &fake_home).output().unwrap();
+    assert!(run(&["init", "--agent", "claude"]).status.success());
+    assert!(run(&["init", "--agent", "claude"]).status.success()); // idempotent
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(v["model"], "x");
+    let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 2, "{pre:?}");
+    assert_eq!(pre[0]["hooks"][0]["command"], "rtk hook claude");
+    assert_eq!(v["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+    assert!(fake_home.join(".claude/settings.json.den-bak").exists());
+    assert!(run(&["init", "--agent", "claude", "--uninstall"]).status.success());
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+    assert!(v["hooks"].get("SessionStart").is_none());
+}
+
+#[test]
+fn env_and_end() {
+    let e = Env::new();
+    let o = e.den(&["env", "--name", "alma"]);
+    assert!(o.status.success());
+    let script = format!("{}\necho n > made.txt; rm old.txt; echo b=$?", s(&o.stdout));
+    let o2 = Command::new("bash").args(["-c", &script]).current_dir(&e.proj)
+        .env("DEN_HOME", &e.home).env("DEN_CONFIG", e.root.join("global.toml")).env("DEN_CONFIRM", "no")
+        .output().unwrap();
+    assert!(s(&o2.stdout).contains("b=1"));
+    let id = e.session_dir().file_name().unwrap().to_string_lossy().into_owned();
+    let o3 = e.den(&["end", &id]);
+    assert!(s(&o3.stderr).contains("1 new file(s)"), "{}", s(&o3.stderr));
+}

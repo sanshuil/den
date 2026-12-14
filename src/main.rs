@@ -1,6 +1,7 @@
 mod classify;
 mod cmd;
 mod config;
+mod hook;
 mod session;
 mod shim;
 mod util;
@@ -63,8 +64,31 @@ enum Cmd {
         #[arg(required = true)]
         paths: Vec<String>,
     },
-    /// Write default config and install shims under ~/.den
-    Init,
+    /// Write default config + shims; with --agent, install the agent's hooks
+    Init {
+        /// Install hooks into this agent (supported: claude)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Install into ./.claude/settings.local.json instead of ~/.claude/settings.json
+        #[arg(long)]
+        project: bool,
+        /// Remove den hooks from the agent's settings
+        #[arg(long)]
+        uninstall: bool,
+    },
+    /// Agent hook entry point (reads hook JSON on stdin)
+    #[command(hide = true)]
+    Hook { agent: String },
+    /// Print exports that put a shell/launcher into a den session: eval "$(den env)"
+    Env {
+        #[arg(long)]
+        name: Option<String>,
+        /// Reuse an existing session instead of creating one
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// End a session started with `den env`
+    End { id: String },
 }
 
 fn main() {
@@ -92,7 +116,21 @@ fn main() {
             force,
         } => cmd::restore(path, session, all, force).map(|_| 0),
         Cmd::CheckDelete { paths } => cmd::check_delete(paths),
-        Cmd::Init => cmd::init().map(|_| 0),
+        Cmd::Init {
+            agent,
+            project,
+            uninstall,
+        } => match agent {
+            Some(a) => cmd::init_agent(&a, project, uninstall).map(|_| 0),
+            None => cmd::init().map(|_| {
+                println!("\nhook into Claude Code:  den init --agent claude");
+                println!("or wrap any agent:      den run -- codex");
+                0
+            }),
+        },
+        Cmd::Hook { agent } => Ok(hook::run(&agent)),
+        Cmd::Env { name, id } => cmd::env(name, id).map(|_| 0),
+        Cmd::End { id } => cmd::end(&id).map(|_| 0),
     };
     match res {
         Ok(c) => std::process::exit(c),
