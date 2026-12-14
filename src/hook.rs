@@ -142,7 +142,6 @@ fn ensure_session(sid: &str, cwd: &Path) -> Result<Session> {
 }
 
 fn session_start(sid: &str, cwd: &Path) -> Result<Option<Value>> {
-    let _ = crate::cmd::gc(false);
     let mut s = ensure_session(sid, cwd)?;
     if s.meta.end.is_some() && s.meta.source == "claude" {
         // resumed session
@@ -150,6 +149,9 @@ fn session_start(sid: &str, cwd: &Path) -> Result<Option<Value>> {
         s.meta.pid = agent_pid();
         s.save()?;
     }
+    // gc only after this session is registered as live, so a resumed
+    // session's own Claude tmp dir is never collected
+    let _ = crate::cmd::gc(false);
     let env = env_script(&s)?;
     std::fs::write(s.dir.join("env.sh"), &env)?;
     if let Some(f) = std::env::var_os("CLAUDE_ENV_FILE").filter(|f| !f.is_empty()) {
@@ -182,6 +184,9 @@ fn session_end(sid: &str) -> Result<Option<Value>> {
     s.meta.end = Some(now());
     s.save()?;
     crate::cmd::summary(&s, &created);
+    if let Some(d) = crate::claudetmp::find(sid) {
+        eprintln!("den: Claude tmp for this session: {} ({})", d.path.display(), crate::util::human_size(d.bytes));
+    }
     let _ = crate::cmd::gc(false);
     Ok(None)
 }

@@ -37,6 +37,22 @@ pub struct Config {
     pub tmp: TmpCfg,
     pub delete: DeleteCfg,
     pub hook: HookCfg,
+    pub claude_tmp: ClaudeTmpCfg,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClaudeTmpCfg {
+    /// clean /tmp/claude-<uid>/<project>/<session>/ dirs in `den gc`
+    pub clean: bool,
+    /// idle time (newest file mtime) before a dir is removed
+    pub expire: String,
+}
+
+impl Default for ClaudeTmpCfg {
+    fn default() -> Self {
+        ClaudeTmpCfg { clean: true, expire: "3d".into() }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -149,6 +165,13 @@ protected = ["~", "/", "~/Desktop", "~/Documents", "~/Downloads", "~/project", "
 opaque = "ask"
 # rewrite absolute /bin/rm, /usr/bin/git … to bare names so the shim catches them
 rewrite = true
+
+[claude_tmp]
+# Claude Code's own temp area /tmp/claude-<uid>/<project>/<session-id>/ (task
+# output). `den gc` removes session dirs idle longer than expire; running
+# sessions and loose files at the root are never touched.
+clean = true
+expire = "3d"
 "#;
 
 pub fn global_path() -> PathBuf {
@@ -192,6 +215,7 @@ pub fn load(project: Option<&Path>) -> Result<Config> {
     }
     crate::util::parse_duration(&cfg.tmp.expire)?;
     crate::util::parse_duration(&cfg.delete.confirm_timeout)?;
+    crate::util::parse_duration(&cfg.claude_tmp.expire)?;
     if !["ask", "deny", "allow"].contains(&cfg.hook.opaque.as_str()) {
         anyhow::bail!("hook.opaque must be ask | deny | allow");
     }

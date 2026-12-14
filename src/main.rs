@@ -1,5 +1,6 @@
 mod analyze;
 mod classify;
+mod claudetmp;
 mod cmd;
 mod config;
 mod hook;
@@ -92,6 +93,18 @@ enum Cmd {
     },
     /// End a session started with `den env`
     End { id: String },
+    /// Report (and clean) Claude Code's /tmp/claude-<uid> temp area
+    ClaudeTmp {
+        /// remove session dirs idle longer than claude_tmp.expire
+        #[arg(long)]
+        clean: bool,
+        /// show what --clean would remove
+        #[arg(long)]
+        dry_run: bool,
+        /// override the idle threshold, e.g. 12h
+        #[arg(long)]
+        older: Option<String>,
+    },
     /// Show how the hook would treat a shell command (rewrite / findings)
     Explain {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -139,6 +152,7 @@ fn main() {
         Cmd::Hook { agent } => Ok(hook::run(&agent)),
         Cmd::Env { name, id } => cmd::env(name, id).map(|_| 0),
         Cmd::End { id } => cmd::end(&id).map(|_| 0),
+        Cmd::ClaudeTmp { clean, dry_run, older } => claudetmp::report(clean, older, dry_run).map(|_| 0),
         Cmd::Explain { command } => {
             let c = command.join(" ");
             let a = analyze::analyze(&c, true);

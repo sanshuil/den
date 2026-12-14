@@ -52,7 +52,19 @@ den clean <id> | --older 3d | --ended
 den gc
 den check-delete <paths…>    # 只判断不删，输出 JSON
 den explain "<command>"      # 看 hook 会怎么处理一条命令
+den claude-tmp [--dry-run|--clean] [--older 12h]   # Claude Code 自己的 /tmp/claude-<uid>
 ```
+
+## Claude Code 自己的临时目录
+
+Claude Code 会往 `/tmp/claude-<uid>/<项目>/<session_id>/` 写后台任务输出，但从来不清理，GitHub 上有人因此把磁盘写满。den 会：
+
+- 在 `den show` 和 SessionEnd 的总结里，列出这个 session 对应的 Claude 临时目录和占用大小
+- 在 `den gc` 里删掉闲置超过 `claude_tmp.expire`（默认 3 天）的 session 子目录。是否闲置看里面最新文件的修改时间；还在运行的 session 永远不删
+- 根目录下散落的文件，以及 Claude 自己的内部文件（`bash-edit-diff/`、`cache-break-state-*`、`fswatch-probe-*`），只在报告里列出来，不删
+- 目录不存在，或者属主不是当前用户，就什么都不做
+
+关掉：`[claude_tmp] clean = false`
 
 ## 命令解析（参考 dcg）
 

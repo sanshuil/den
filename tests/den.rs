@@ -37,6 +37,7 @@ impl Env {
             .env("DEN_HOME", &self.home)
             .env("DEN_CONFIG", self.root.join("global.toml"))
             .env("DEN_TMP_ROOT", self.root.join("tmproot"))
+            .env("DEN_CLAUDE_TMP", self.root.join("claudetmp"))
             .env_remove("DEN_SESSION")
             .env_remove("DEN_CONFIRM");
         c
@@ -447,4 +448,61 @@ fn tmp_root_empty_keeps_tmp_inside_session() {
     let sd = e.session_dir();
     assert!(std::fs::symlink_metadata(sd.join("tmp")).unwrap().is_dir());
     assert!(s(&o.stdout).starts_with(&sd.canonicalize().unwrap().display().to_string()));
+}
+
+#[test]
+fn claude_tmp_report_and_gc() {
+    let e = Env::new();
+    let ct = e.root.join("claudetmp");
+    let old = ct.join("-Users-x-proj/11111111-2222-3333-4444-555555555555");
+    let fresh = ct.join("-Users-x-proj/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    for d in [&old, &fresh] {
+        std::fs::create_dir_all(d.join("tasks")).unwrap();
+        std::fs::write(d.join("tasks/x.output"), "out").unwrap();
+    }
+    std::fs::write(ct.join("mr-desc.md"), "loose").unwrap();
+    std::fs::create_dir_all(ct.join("bash-edit-diff")).unwrap();
+    // age the old one: 5 days
+    let t = std::time::SystemTime::now() - Duration::from_secs(5 * 86400);
+    for p in [old.join("tasks/x.output"), old.join("tasks"), old.clone()] {
+        std::fs::File::options().read(true).open(&p).ok();
+        let f = std::fs::File::open(&p).unwrap();
+        f.set_modified(t).ok();
+    }
+    let r = s(&e.den(&["claude-tmp", "--dry-run"]).stdout);
+    assert!(r.contains("session dirs: 2") && r.contains("would remove 1"), "{r}");
+    assert!(r.contains("mr-desc.md"), "{r}");
+    assert!(old.exists());
+    let o = e.den(&["gc"]);
+    assert!(s(&o.stdout).contains("1 idle Claude tmp"), "{}", s(&o.stdout));
+    assert!(!old.exists() && fresh.exists());
+    assert!(ct.join("mr-desc.md").exists() && ct.join("bash-edit-diff").exists());
+    // disabled via config
+    std::fs::write(e.root.join("global.toml"), "[claude_tmp]\nclean = false\n").unwrap();
+    std::fs::write(e.proj.join("dummy"), "").unwrap();
+    let o = e.den(&["gc"]);
+    assert!(!s(&o.stdout).contains("Claude tmp"), "{}", s(&o.stdout));
+}
+
+#[test]
+fn claude_tmp_skips_running_session() {
+    let e = Env::new();
+    let sid = "99999999-8888-7777-6666-555555555555";
+    let d = e.root.join("claudetmp/-p").join(sid);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("f"), "x").unwrap();
+    let t = std::time::SystemTime::now() - Duration::from_secs(9 * 86400);
+    for p in [d.join("f"), d.clone()] {
+        std::fs::File::open(&p).unwrap().set_modified(t).ok();
+    }
+    // a live den session (this test process's pid) owns that Claude session
+    let mut v = ev(&e, "SessionStart", serde_json::json!({}));
+    v["session_id"] = serde_json::json!(sid);
+    hook(&e, v, None);
+    let meta = e.session_dir().join("meta.json");
+    let mut m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+    m["pid"] = serde_json::json!(std::process::id());
+    std::fs::write(&meta, m.to_string()).unwrap();
+    e.den(&["gc"]);
+    assert!(d.exists(), "dir of a running session must survive gc");
 }

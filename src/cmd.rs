@@ -213,6 +213,12 @@ pub fn show(q: &str) -> Result<()> {
         println!("exit     {c}");
     }
     println!("dir      {}", s.dir.display());
+    if let Some(sid) = &m.agent_session {
+        println!("agent    {} session {sid}", m.source);
+        if let Some(d) = crate::claudetmp::find(sid) {
+            println!("claude   {} ({})", d.path.display(), human_size(d.bytes));
+        }
+    }
 
     let tmp = s.tmp();
     let files: Vec<_> = walkdir::WalkDir::new(&tmp)
@@ -327,6 +333,17 @@ pub fn gc(verbose: bool) -> Result<()> {
             cfg.tmp.expire,
             human_size(freed)
         );
+    }
+    if cfg.claude_tmp.clean {
+        let (cn, cf, _) = crate::claudetmp::gc(parse_duration(&cfg.claude_tmp.expire)?, false)?;
+        if verbose {
+            println!(
+                "gc: removed {cn} idle Claude tmp dir(s) in {} (idle > {}), freed {}",
+                crate::claudetmp::root().display(),
+                cfg.claude_tmp.expire,
+                human_size(cf)
+            );
+        }
     }
     Ok(())
 }
