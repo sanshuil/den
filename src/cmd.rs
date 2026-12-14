@@ -262,7 +262,16 @@ pub fn show(q: &str) -> Result<()> {
 }
 
 fn remove_session(s: &Session) -> Result<u64> {
-    let size = dir_size(&s.dir);
+    let mut size = dir_size(&s.dir);
+    let tmp = s.tmp();
+    // external tmp dir: only ever remove a dir named after this session
+    if !tmp.starts_with(&s.dir)
+        && tmp.file_name().is_some_and(|n| n.to_string_lossy() == s.meta.id)
+        && tmp.is_dir()
+    {
+        size += dir_size(&tmp);
+        std::fs::remove_dir_all(&tmp).with_context(|| format!("remove {}", tmp.display()))?;
+    }
     std::fs::remove_dir_all(&s.dir).with_context(|| format!("remove {}", s.dir.display()))?;
     Ok(size)
 }

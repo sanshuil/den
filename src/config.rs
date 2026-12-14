@@ -61,6 +61,8 @@ impl Default for HookCfg {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TmpCfg {
+    /// where session tmp dirs live: <root>/<session-id>. "" = inside the session folder
+    pub root: String,
     pub expire: String,
 }
 
@@ -79,6 +81,7 @@ pub struct DeleteCfg {
 impl Default for TmpCfg {
     fn default() -> Self {
         TmpCfg {
+            root: "/tmp/den".into(),
             expire: "3d".into(),
         }
     }
@@ -114,6 +117,9 @@ impl Default for DeleteCfg {
 pub const DEFAULT_TOML: &str = r#"# den global config. A project can override any key in <project>/.den.toml
 
 [tmp]
+# session TMPDIR = <root>/<session-id>, linked from ~/.den/sessions/<id>/tmp
+# "" keeps it inside the session folder instead
+root = "/tmp/den"
 # ended sessions older than this are removed by `den gc` (runs on every `den run`)
 expire = "3d"
 
@@ -180,7 +186,10 @@ pub fn load(project: Option<&Path>) -> Result<Config> {
         }
     }
     let s = toml::to_string(&merged)?;
-    let cfg: Config = toml::from_str(&s).context("invalid den config")?;
+    let mut cfg: Config = toml::from_str(&s).context("invalid den config")?;
+    if let Ok(r) = std::env::var("DEN_TMP_ROOT") {
+        cfg.tmp.root = r;
+    }
     crate::util::parse_duration(&cfg.tmp.expire)?;
     crate::util::parse_duration(&cfg.delete.confirm_timeout)?;
     if !["ask", "deny", "allow"].contains(&cfg.hook.opaque.as_str()) {

@@ -60,7 +60,7 @@ den check-delete <paths…>    # 只判断不删，输出 JSON
   sessions/
     20261215-000941-claude-5c4d/
       meta.json        命令、项目、开始/结束时间、退出码
-      tmp/             这个 session 的 TMPDIR / TMP / TEMP
+      tmp -> /tmp/den/<id>   这个 session 的 TMPDIR（软链，实际在 /tmp 下，tmp.root 可改）
       trash/abs/...    被"删掉"的文件，保留原始绝对路径结构
       trash.jsonl      回收记录
       deletes.log      每一次删除判定（jsonl）
@@ -92,6 +92,7 @@ den check-delete <paths…>    # 只判断不删，输出 JSON
 
 ```toml
 [tmp]
+root = "/tmp/den"     # "" = 放在 session 文件夹里
 expire = "3d"
 
 [delete]

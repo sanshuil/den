@@ -36,6 +36,7 @@ impl Env {
             .current_dir(&self.proj)
             .env("DEN_HOME", &self.home)
             .env("DEN_CONFIG", self.root.join("global.toml"))
+            .env("DEN_TMP_ROOT", self.root.join("tmproot"))
             .env_remove("DEN_SESSION")
             .env_remove("DEN_CONFIRM");
         c
@@ -109,7 +110,10 @@ fn tmpdir_points_into_session_folder() {
     let o = e.run("echo $TMPDIR; mktemp; mktemp -d; mktemp -t foo", "no");
     let out = s(&o.stdout);
     let sd = e.session_dir();
-    assert!(out.lines().all(|l| l.starts_with(&sd.join("tmp").display().to_string())), "{out}");
+    let real = sd.join("tmp").canonicalize().unwrap();
+    assert!(real.starts_with(e.root.join("tmproot")), "{real:?}");
+    assert!(std::fs::symlink_metadata(sd.join("tmp")).unwrap().file_type().is_symlink());
+    assert!(out.lines().all(|l| l.starts_with(&real.display().to_string())), "{out}");
 }
 
 #[test]
@@ -328,6 +332,7 @@ fn hook_session_lifecycle() {
         .current_dir(&e.proj)
         .env("DEN_HOME", &e.home)
         .env("DEN_CONFIG", e.root.join("global.toml"))
+        .env("DEN_TMP_ROOT", e.root.join("tmproot"))
         .env("DEN_CONFIRM", "no")
         .output()
         .unwrap();
@@ -413,10 +418,33 @@ fn env_and_end() {
     assert!(o.status.success());
     let script = format!("{}\necho n > made.txt; rm old.txt; echo b=$?", s(&o.stdout));
     let o2 = Command::new("bash").args(["-c", &script]).current_dir(&e.proj)
-        .env("DEN_HOME", &e.home).env("DEN_CONFIG", e.root.join("global.toml")).env("DEN_CONFIRM", "no")
+        .env("DEN_HOME", &e.home).env("DEN_CONFIG", e.root.join("global.toml")).env("DEN_TMP_ROOT", e.root.join("tmproot")).env("DEN_CONFIRM", "no")
         .output().unwrap();
     assert!(s(&o2.stdout).contains("b=1"));
     let id = e.session_dir().file_name().unwrap().to_string_lossy().into_owned();
     let o3 = e.den(&["end", &id]);
     assert!(s(&o3.stderr).contains("1 new file(s)"), "{}", s(&o3.stderr));
+}
+
+#[test]
+fn tmp_dir_itself_protected_and_cleaned_with_session() {
+    let e = Env::new();
+    let o = e.run("touch $TMPDIR/x; rm -rf \"$TMPDIR\"; echo a=$?; rm -rf $TMPDIR/x; echo b=$?", "yes");
+    let out = s(&o.stdout);
+    assert!(out.contains("a=1") && out.contains("b=0"), "{out}");
+    let real = e.session_dir().join("tmp").canonicalize().unwrap();
+    std::fs::write(real.join("big"), vec![0u8; 4096]).unwrap();
+    let o = e.den(&["clean", "--ended"]);
+    assert!(o.status.success());
+    assert!(!real.exists(), "external tmp should be removed with the session");
+    assert!(e.root.join("tmproot").exists());
+}
+
+#[test]
+fn tmp_root_empty_keeps_tmp_inside_session() {
+    let e = Env::new();
+    let o = e.cmd(&["run", "--", "bash", "-c", "echo $TMPDIR"]).env("DEN_TMP_ROOT", "").output().unwrap();
+    let sd = e.session_dir();
+    assert!(std::fs::symlink_metadata(sd.join("tmp")).unwrap().is_dir());
+    assert!(s(&o.stdout).starts_with(&sd.canonicalize().unwrap().display().to_string()));
 }

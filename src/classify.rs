@@ -86,12 +86,15 @@ impl Ctx {
     ) -> Result<Ctx> {
         let tmp = session_dir.as_ref().map(|d| canon(&d.join("tmp")));
         let cfg = config::load(Some(&project))?;
-        let protected = cfg
+        let mut protected: Vec<PathBuf> = cfg
             .delete
             .protected
             .iter()
             .map(|s| canon(&expand_tilde(s)))
             .collect();
+        if !cfg.tmp.root.trim().is_empty() {
+            protected.push(canon(&expand_tilde(cfg.tmp.root.trim())));
+        }
         Ok(Ctx {
             session,
             session_dir,
@@ -160,7 +163,8 @@ impl Ctx {
         if let Some(t) = &self.tmp
             && p.starts_with(t)
         {
-            return Class::OwnTmp;
+            // the tmp dir itself is den's; only its contents are the agent's
+            return if p == t { Class::Protected } else { Class::OwnTmp };
         }
         if self.tracked().contains(p) {
             return Class::Existing;

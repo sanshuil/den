@@ -20,6 +20,9 @@ pub struct Meta {
     /// the agent's own session id (Claude Code session_id), if known
     #[serde(default)]
     pub agent_session: Option<String>,
+    /// real tmp dir (absent = <session>/tmp, for older sessions)
+    #[serde(default)]
+    pub tmp: Option<String>,
 }
 
 fn default_source() -> String {
@@ -72,8 +75,12 @@ impl Session {
         Ok(())
     }
 
+    /// The real tmp directory (not the convenience symlink).
     pub fn tmp(&self) -> PathBuf {
-        self.dir.join("tmp")
+        match &self.meta.tmp {
+            Some(t) => PathBuf::from(t),
+            None => self.dir.join("tmp"),
+        }
     }
 
     pub fn trash_entries(&self) -> Vec<TrashEntry> {
@@ -154,7 +161,7 @@ pub fn create_with(
         let dir = root.join(&id);
         match std::fs::create_dir(&dir) {
             Ok(()) => {
-                std::fs::create_dir(dir.join("tmp"))?;
+                let tmp = make_tmp(&dir, &id, cwd)?;
                 let s = Session {
                     dir,
                     meta: Meta {
@@ -168,6 +175,7 @@ pub fn create_with(
                         exit_code: None,
                         source: source.into(),
                         agent_session: agent_session.map(String::from),
+                        tmp: Some(tmp.display().to_string()),
                     },
                 };
                 s.save()?;
@@ -178,6 +186,37 @@ pub fn create_with(
         }
     }
     bail!("could not allocate session id")
+}
+
+/// Create the session tmp dir: <tmp.root>/<id> (0700) plus a `tmp` symlink in
+/// the session folder, or a plain <session>/tmp when tmp.root is "".
+fn make_tmp(dir: &Path, id: &str, cwd: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let root = crate::config::load(Some(cwd))
+        .map(|c| c.tmp.root)
+        .unwrap_or_else(|_| "/tmp/den".into());
+    if root.trim().is_empty() {
+        let t = dir.join("tmp");
+        std::fs::create_dir(&t)?;
+        return Ok(crate::util::canon(&t));
+    }
+    let root = crate::util::expand_tilde(root.trim());
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root)
+        .with_context(|| format!("create {}", root.display()))?;
+    let md = std::fs::metadata(&root)?;
+    use std::os::unix::fs::MetadataExt;
+    if md.uid() != unsafe { libc::getuid() } {
+        bail!("{} is owned by another user; set tmp.root in den config", root.display());
+    }
+    if md.permissions().mode() & 0o022 != 0 {
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let t = root.join(id);
+    std::fs::DirBuilder::new().mode(0o700).create(&t)
+        .with_context(|| format!("create {}", t.display()))?;
+    let t = crate::util::canon(&t);
+    std::os::unix::fs::symlink(&t, dir.join("tmp"))?;
+    Ok(t)
 }
 
 pub fn all() -> Vec<Session> {
