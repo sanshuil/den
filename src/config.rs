@@ -1,0 +1,159 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Allow,
+    Trash,
+    Confirm,
+    Deny,
+}
+
+impl Action {
+    /// Bulk escalation. Tops out at confirm: a big delete becomes a question
+    /// for the human, never a silent pass.
+    pub fn escalate(self) -> Action {
+        match self {
+            Action::Allow => Action::Trash,
+            Action::Trash => Action::Confirm,
+            a => a,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Action::Allow => "allow",
+            Action::Trash => "trash",
+            Action::Confirm => "confirm",
+            Action::Deny => "deny",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub tmp: TmpCfg,
+    pub delete: DeleteCfg,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TmpCfg {
+    pub expire: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeleteCfg {
+    pub own_tmp: Action,
+    pub created: Action,
+    pub existing: Action,
+    pub outside: Action,
+    pub bulk_threshold: usize,
+    pub confirm_timeout: String,
+    pub protected: Vec<String>,
+}
+
+impl Default for TmpCfg {
+    fn default() -> Self {
+        TmpCfg {
+            expire: "3d".into(),
+        }
+    }
+}
+
+impl Default for DeleteCfg {
+    fn default() -> Self {
+        DeleteCfg {
+            own_tmp: Action::Allow,
+            created: Action::Trash,
+            existing: Action::Confirm,
+            outside: Action::Deny,
+            bulk_threshold: 20,
+            confirm_timeout: "60s".into(),
+            protected: [
+                "~",
+                "/",
+                "~/Desktop",
+                "~/Documents",
+                "~/Downloads",
+                "~/project",
+                "~/Project",
+                "~/.ssh",
+                "~/.config",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        }
+    }
+}
+
+pub const DEFAULT_TOML: &str = r#"# den global config. A project can override any key in <project>/.den.toml
+
+[tmp]
+# ended sessions older than this are removed by `den gc` (runs on every `den run`)
+expire = "3d"
+
+[delete]
+# action per class: allow | trash | confirm | deny
+#   allow   = really delete
+#   trash   = move into the session's trash/ (restore with `den restore`)
+#   confirm = macOS dialog; "Allow delete" -> trash, Block / timeout -> blocked
+#   deny    = blocked, the agent gets an error message
+own_tmp  = "allow"    # files under this session's $TMPDIR
+created  = "trash"    # files this session created
+existing = "confirm"  # files that existed before the session (or tracked by git)
+outside  = "deny"     # pre-existing files outside the project
+
+# more than N files in one command -> one level stricter (allow -> trash -> confirm)
+bulk_threshold = 20
+# unanswered dialog counts as Block
+confirm_timeout = "60s"
+# deleting these paths themselves is always denied (plus /, $HOME, the project
+# root and its ancestors, any .git directory, and den's own data)
+protected = ["~", "/", "~/Desktop", "~/Documents", "~/Downloads", "~/project", "~/Project", "~/.ssh", "~/.config"]
+"#;
+
+pub fn global_path() -> PathBuf {
+    std::env::var_os("DEN_CONFIG")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::util::home_dir().join(".config/den/config.toml"))
+}
+
+fn merge(a: &mut toml::Table, b: toml::Table) {
+    for (k, v) in b {
+        if let toml::Value::Table(bt) = v {
+            if let Some(toml::Value::Table(at)) = a.get_mut(&k) {
+                merge(at, bt);
+                continue;
+            }
+            a.insert(k, toml::Value::Table(bt));
+        } else {
+            a.insert(k, v);
+        }
+    }
+}
+
+pub fn load(project: Option<&Path>) -> Result<Config> {
+    let mut merged = toml::Table::new();
+    let mut files = vec![global_path()];
+    if let Some(p) = project {
+        files.push(p.join(".den.toml"));
+    }
+    for f in files {
+        if let Ok(s) = std::fs::read_to_string(&f) {
+            let t: toml::Table =
+                toml::from_str(&s).with_context(|| format!("parse {}", f.display()))?;
+            merge(&mut merged, t);
+        }
+    }
+    let s = toml::to_string(&merged)?;
+    let cfg: Config = toml::from_str(&s).context("invalid den config")?;
+    crate::util::parse_duration(&cfg.tmp.expire)?;
+    crate::util::parse_duration(&cfg.delete.confirm_timeout)?;
+    Ok(cfg)
+}
