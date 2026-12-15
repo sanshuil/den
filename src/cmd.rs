@@ -16,9 +16,12 @@ pub fn ensure_shims() -> Result<PathBuf> {
         if std::fs::read_link(&link).ok().as_deref() == Some(me.as_path()) {
             continue;
         }
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&me, &link)
-            .with_context(|| format!("symlink {}", link.display()))?;
+        // several shells start at once: build aside, then rename over (atomic)
+        let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(&me, &tmp)
+            .with_context(|| format!("symlink {}", tmp.display()))?;
+        std::fs::rename(&tmp, &link).with_context(|| format!("rename to {}", link.display()))?;
     }
     Ok(dir)
 }
@@ -153,6 +156,15 @@ pub fn summary(s: &Session, created: &[String]) {
     if created.len() > 10 {
         eprintln!("  … {} more", created.len() - 10);
     }
+    let ch = crate::snapshot::changes(&s.dir, Path::new(&s.meta.cwd));
+    if !ch.is_empty() {
+        let del = ch.iter().filter(|c| c.1 == crate::snapshot::Change::Deleted).count();
+        eprintln!(
+            "den: {} file(s) with no git copy were modified and {del} deleted; \
+             the versions from session start: den restore --snapshot <path>",
+            ch.len() - del
+        );
+    }
     eprintln!("den: details: den show {}", s.meta.id);
 }
 
@@ -171,6 +183,9 @@ pub fn ls() -> Result<()> {
         let (new, trashed, blocked) = counts(&s);
         let status = if s.meta.running() {
             "running".to_string()
+        } else if s.meta.end.is_none() && s.meta.pid == 0 {
+            // attached from a shell: no process of its own, only an idle clock
+            if now() - s.last_active() < 900.0 { "active" } else { "idle" }.to_string()
         } else if s.meta.end.is_none() {
             "crashed".to_string()
         } else {
@@ -206,7 +221,13 @@ pub fn show(q: &str) -> Result<()> {
         "time     {} → {}",
         local_time(m.start, false),
         m.end.map(|e| local_time(e, false)).unwrap_or_else(|| {
-            if m.running() { "running".into() } else { "crashed (no end)".into() }
+            if m.running() {
+                "running".into()
+            } else if m.pid == 0 {
+                format!("last active {}", local_time(s.last_active(), false))
+            } else {
+                "crashed (no end)".into()
+            }
         })
     );
     if let Some(c) = m.exit_code {
@@ -244,6 +265,29 @@ pub fn show(q: &str) -> Result<()> {
         println!("  … {} more", created.len() - 30);
     }
 
+    if let Some(i) = crate::snapshot::info(&s.dir) {
+        match &i.skipped {
+            Some(why) => println!("\nsnapshot: none ({why})"),
+            None => println!(
+                "\nsnapshot: {} file(s) with no git copy at session start, {} saved{}",
+                i.listed,
+                i.saved,
+                if i.partial { " (partial: limit reached)" } else { "" }
+            ),
+        }
+        let ch = crate::snapshot::changes(&s.dir, Path::new(&m.cwd));
+        for (rel, c) in ch.iter().take(30) {
+            let mark = if *c == crate::snapshot::Change::Deleted { "deleted " } else { "modified" };
+            println!("  {mark}  {}", rel.display());
+        }
+        if ch.len() > 30 {
+            println!("  … {} more", ch.len() - 30);
+        }
+        if !ch.is_empty() {
+            println!("  restore: den restore --snapshot <path> --session {}", m.id);
+        }
+    }
+
     let trash = s.trash_entries();
     println!("\ntrash: {} item(s)", trash.len());
     for t in &trash {
@@ -268,16 +312,7 @@ pub fn show(q: &str) -> Result<()> {
 }
 
 fn remove_session(s: &Session) -> Result<u64> {
-    let mut size = dir_size(&s.dir);
-    let tmp = s.tmp();
-    // external tmp dir: only ever remove a dir named after this session
-    if !tmp.starts_with(&s.dir)
-        && tmp.file_name().is_some_and(|n| n.to_string_lossy() == s.meta.id)
-        && tmp.is_dir()
-    {
-        size += dir_size(&tmp);
-        std::fs::remove_dir_all(&tmp).with_context(|| format!("remove {}", tmp.display()))?;
-    }
+    let size = s.purge_tmp()? + dir_size(&s.dir);
     std::fs::remove_dir_all(&s.dir).with_context(|| format!("remove {}", s.dir.display()))?;
     Ok(size)
 }
@@ -315,26 +350,42 @@ pub fn clean(id: Option<String>, older: Option<String>, ended: bool) -> Result<(
 
 pub fn gc(verbose: bool) -> Result<()> {
     let cfg = config::load(None)?;
-    let secs = parse_duration(&cfg.tmp.expire)?;
-    let (mut n, mut freed) = (0, 0u64);
+    let tmp_secs = parse_duration(&cfg.tmp.expire)?;
+    let all_secs = parse_duration(&cfg.session.expire)?;
+    let (mut n, mut nt, mut freed) = (0, 0, 0u64);
     for s in session::all() {
         if s.meta.running() {
             continue;
         }
-        let ref_t = s.meta.end.unwrap_or(s.meta.start);
-        if now() - ref_t > secs {
+        // two stages: scratch files go first, the record (trash, snapshot,
+        // logs) stays restorable for session.expire
+        let idle = now() - s.last_active();
+        if idle > all_secs {
             freed += remove_session(&s)?;
             n += 1;
+        } else if idle > tmp_secs && s.tmp().is_dir() {
+            freed += s.purge_tmp()?;
+            nt += 1;
         }
     }
     if verbose {
         println!(
-            "gc: removed {n} session(s) older than {}, freed {}",
+            "gc: removed {n} session(s) idle > {} and the tmp dir of {nt} idle > {}, freed {}",
+            cfg.session.expire,
             cfg.tmp.expire,
             human_size(freed)
         );
     }
-    if cfg.claude_tmp.clean {
+    // The Claude tmp sweep walks every session dir. `den gc` always does it;
+    // the implicit gc on session start/end at most once an hour.
+    let stamp = den_home().join("claude-gc.stamp");
+    let recent = std::fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|d| d.as_secs() < 3600);
+    if cfg.claude_tmp.clean && (verbose || !recent) {
+        let _ = std::fs::create_dir_all(den_home()).and_then(|_| std::fs::write(&stamp, ""));
         let (cn, cf, _) = crate::claudetmp::gc(parse_duration(&cfg.claude_tmp.expire)?, false)?;
         if verbose {
             println!(
@@ -405,6 +456,41 @@ pub fn restore(path: Option<String>, session_q: Option<String>, all: bool, force
     Ok(())
 }
 
+/// Put back a file as it was when a session started (from its snapshot).
+/// Newest session that has a copy wins unless --session names one.
+pub fn restore_snapshot(path: Option<String>, session_q: Option<String>, force: bool) -> Result<()> {
+    let p = path.context("usage: den restore --snapshot <path> [--session <id>] [--force]")?;
+    let abs = resolve(Path::new(&p), &canon(&std::env::current_dir()?));
+    let sessions = match &session_q {
+        Some(q) => vec![session::find(q)?],
+        None => session::all(),
+    };
+    let (s, src) = sessions
+        .into_iter()
+        .rev()
+        .find_map(|s| {
+            let c = crate::snapshot::copy_of(&s.dir, &canon(Path::new(&s.meta.cwd)), &abs)?;
+            Some((s, c))
+        })
+        .with_context(|| format!("{p} is in no session snapshot (clean tracked files are not copied: use git)"))?;
+    if std::fs::symlink_metadata(&abs).is_ok() {
+        if !force {
+            bail!("{} exists; use --force (the current file is kept as {}.den-replaced)", abs.display(), abs.display());
+        }
+        let backup = PathBuf::from(format!("{}.den-replaced", abs.display()));
+        std::fs::rename(&abs, &backup)?;
+        eprintln!("moved existing {} → {}", abs.display(), backup.display());
+    }
+    crate::snapshot::copy_out(&src, &abs).with_context(|| format!("restore {}", abs.display()))?;
+    println!(
+        "restored {} as of {} (session {})",
+        abs.display(),
+        local_time(s.meta.start, false),
+        s.meta.id
+    );
+    Ok(())
+}
+
 pub fn check_delete(paths: Vec<String>) -> Result<i32> {
     let ctx = Ctx::from_env()?;
     let abs: Vec<PathBuf> = paths
@@ -424,45 +510,6 @@ pub fn check_delete(paths: Vec<String>) -> Result<i32> {
     });
     println!("{v}");
     Ok(if action == Action::Allow { 0 } else { 2 })
-}
-
-pub fn init() -> Result<()> {
-    let p = config::global_path();
-    if p.exists() {
-        println!("config exists: {}", p.display());
-    } else {
-        std::fs::create_dir_all(p.parent().unwrap())?;
-        std::fs::write(&p, config::DEFAULT_TOML)?;
-        println!("wrote {}", p.display());
-    }
-    let shims = ensure_shims()?;
-    println!("shims: {}", shims.display());
-    Ok(())
-}
-
-pub fn init_agent(agent: &str, project: bool, uninstall: bool) -> Result<()> {
-    if agent != "claude" {
-        bail!("unsupported agent {agent:?}; supported: claude (others: use `den run -- <agent>`)");
-    }
-    if !uninstall {
-        init()?;
-    }
-    let settings = if project {
-        canon(&std::env::current_dir()?).join(".claude/settings.local.json")
-    } else {
-        home_dir().join(".claude/settings.json")
-    };
-    let den = crate::hook::install_claude(&settings, uninstall)?;
-    if uninstall {
-        println!("removed den hooks from {}", settings.display());
-    } else {
-        println!("installed den hooks in {}", settings.display());
-        println!("  SessionStart / PreToolUse(Bash) / SessionEnd → {den} hook claude");
-        println!("  backup: {}", settings.with_extension("json.den-bak").display());
-        println!("\nJust run `claude` as usual. Every Claude Code session gets its own den folder:");
-        println!("  den ls | den show last | den restore <path>");
-    }
-    Ok(())
 }
 
 /// Print shell exports that put the current shell into a (new) den session.

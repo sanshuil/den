@@ -194,6 +194,14 @@ pub fn strip_wrappers(words: &[Word]) -> (Wrap, &[Word]) {
                     i += 1;
                 }
             }
+            // rtk (output condenser) runs the command it is given; its own
+            // hook rewrites `git checkout` into `rtk git checkout`
+            "rtk" => {
+                i += 1;
+                if i < words.len() && matches!(words[i].text.as_str(), "proxy" | "bypass" | "run") {
+                    i += 1;
+                }
+            }
             "nice" | "ionice" => {
                 i += 1;
                 while i < words.len() && words[i].text.starts_with('-') {
@@ -459,6 +467,9 @@ mod tests {
             ("git restore --staged --worktree x", "git-restore"),
             ("git restore -S -W x", "git-restore"),
             ("git stash drop", "git-stash-drop"),
+            ("rtk git checkout -- .", "git-checkout-paths"),
+            ("rtk proxy git reset --hard", "git-reset-hard"),
+            ("rtk find . -delete", "find-delete"),
             ("git branch -D feat", "git-branch-force-delete"),
             ("git push --force origin main", "git-push-force"),
             ("git push origin +main", "git-push-force"),

@@ -89,6 +89,38 @@ pub fn parse_duration(s: &str) -> Result<f64> {
     Ok(n * m)
 }
 
+/// "200M", "1.5G", "512K", or plain bytes.
+pub fn parse_size(s: &str) -> Result<u64> {
+    let s = s.trim();
+    let idx = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (num, unit) = s.split_at(idx);
+    let n: f64 = num.parse().map_err(|_| anyhow!("bad size: {s:?}"))?;
+    let m: f64 = match unit.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1.0,
+        "K" | "KB" => 1024.0,
+        "M" | "MB" => 1024.0 * 1024.0,
+        "G" | "GB" => 1024.0 * 1024.0 * 1024.0,
+        _ => bail!("bad size unit: {s:?} (use K/M/G)"),
+    };
+    Ok((n * m) as u64)
+}
+
+/// When a process was started, as `ps` prints it. Stored next to a pid so a
+/// recycled pid isn't mistaken for the agent that owned a session.
+pub fn proc_start(pid: u32) -> Option<String> {
+    let o = std::process::Command::new("/bin/ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    (o.status.success() && !s.is_empty()).then_some(s)
+}
+
 /// File creation (birth) time. None if unsupported — callers treat that as
 /// "pre-existing", which is the safe side.
 pub fn birthtime(p: &Path) -> Option<f64> {

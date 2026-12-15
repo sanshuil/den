@@ -1,4 +1,5 @@
 mod analyze;
+mod attach;
 mod classify;
 mod claudetmp;
 mod cmd;
@@ -8,6 +9,8 @@ mod inline;
 mod lex;
 mod session;
 mod shim;
+mod setup;
+mod snapshot;
 mod util;
 
 use clap::{Parser, Subcommand};
@@ -62,23 +65,53 @@ enum Cmd {
         /// Overwrite (the existing file is kept as <path>.den-replaced)
         #[arg(long)]
         force: bool,
+        /// Restore the file as it was when the session started, from the
+        /// session snapshot, instead of from the trash
+        #[arg(long)]
+        snapshot: bool,
     },
     /// Classify a delete without doing it; JSON out, exit 0 = allow, 2 = not allowed
     CheckDelete {
         #[arg(required = true)]
         paths: Vec<String>,
     },
-    /// Write default config + shims; with --agent, install the agent's hooks
+    /// Set den up: config, shims, and the parts that apply here
+    /// (claude hooks, zsh snippet, agent skill). Safe to re-run; it repairs.
     Init {
-        /// Install hooks into this agent (supported: claude)
-        #[arg(long)]
-        agent: Option<String>,
-        /// Install into ./.claude/settings.local.json instead of ~/.claude/settings.json
+        /// Only these parts: claude, shell, skill (default: all that apply)
+        parts: Vec<String>,
+        /// Claude hooks into ./.claude/settings.local.json instead of ~/.claude/settings.json
         #[arg(long)]
         project: bool,
-        /// Remove den hooks from the agent's settings
+        /// Remove what `den init` installed (sessions and trash are kept)
         #[arg(long)]
         uninstall: bool,
+        /// same as the part `claude` (older spelling)
+        #[arg(long, hide = true)]
+        agent: Option<String>,
+        /// same as the part `shell` (older spelling)
+        #[arg(long, hide = true)]
+        shell: bool,
+    },
+    /// Check the installation: binary, config, shims, hooks, shell, skill
+    Doctor,
+    /// Print the config file path; --edit opens it and validates it
+    Config {
+        #[arg(long)]
+        edit: bool,
+    },
+    /// Shell entry point: print the env of the den session for (agent, key)
+    #[command(hide = true)]
+    Attach {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long, default_value_t = 0)]
+        pid: u32,
+        /// the command the shell is about to run ("-" = stdin)
+        #[arg(long)]
+        cmd: Option<String>,
     },
     /// Agent hook entry point (reads hook JSON on stdin)
     #[command(hide = true)]
@@ -135,21 +168,37 @@ fn main() {
             session,
             all,
             force,
-        } => cmd::restore(path, session, all, force).map(|_| 0),
+            snapshot,
+        } => if snapshot {
+            cmd::restore_snapshot(path, session, force)
+        } else {
+            cmd::restore(path, session, all, force)
+        }
+        .map(|_| 0),
         Cmd::CheckDelete { paths } => cmd::check_delete(paths),
         Cmd::Init {
-            agent,
+            mut parts,
             project,
             uninstall,
-        } => match agent {
-            Some(a) => cmd::init_agent(&a, project, uninstall).map(|_| 0),
-            None => cmd::init().map(|_| {
-                println!("\nhook into Claude Code:  den init --agent claude");
-                println!("or wrap any agent:      den run -- codex");
-                0
-            }),
-        },
+            agent,
+            shell,
+        } => {
+            if let Some(a) = agent {
+                if a != "claude" {
+                    eprintln!("den: hooks exist for claude only; other agents: `den init shell` or `den run -- <agent>`");
+                    std::process::exit(2);
+                }
+                parts.push(a);
+            }
+            if shell {
+                parts.push("shell".into());
+            }
+            setup::init(parts, project, uninstall).map(|_| 0)
+        }
+        Cmd::Doctor => setup::doctor(),
+        Cmd::Config { edit } => setup::config_cmd(edit).map(|_| 0),
         Cmd::Hook { agent } => Ok(hook::run(&agent)),
+        Cmd::Attach { agent, key, pid, cmd } => Ok(attach::run(&agent, &key, pid, cmd)),
         Cmd::Env { name, id } => cmd::env(name, id).map(|_| 0),
         Cmd::End { id } => cmd::end(&id).map(|_| 0),
         Cmd::ClaudeTmp { clean, dry_run, older } => claudetmp::report(clean, older, dry_run).map(|_| 0),

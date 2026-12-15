@@ -19,6 +19,7 @@ impl Env {
         let home = root.join("denhome");
         let proj = root.join("proj");
         std::fs::create_dir_all(proj.join("olddir")).unwrap();
+        std::fs::create_dir_all(root.join("userhome")).unwrap();
         std::fs::write(proj.join("old.txt"), "old").unwrap();
         std::fs::write(proj.join("olddir/a.txt"), "a").unwrap();
         git(&proj, &["init", "-q"]);
@@ -38,8 +39,14 @@ impl Env {
             .env("DEN_CONFIG", self.root.join("global.toml"))
             .env("DEN_TMP_ROOT", self.root.join("tmproot"))
             .env("DEN_CLAUDE_TMP", self.root.join("claudetmp"))
-            .env_remove("DEN_SESSION")
+            // `den init` writes into $HOME (~/.claude, ~/.zshenv, skills)
+            .env("HOME", self.root.join("userhome"))
+            .env_remove("ZDOTDIR")
             .env_remove("DEN_CONFIRM");
+        // the suite may itself be running inside a den session
+        for k in ["DEN_SESSION", "DEN_SESSION_DIR", "DEN_PROJECT", "DEN_START"] {
+            c.env_remove(k);
+        }
         c
     }
 
@@ -209,6 +216,31 @@ fn git_clean_is_intercepted() {
 }
 
 #[test]
+fn git_clean_without_force_is_intercepted() {
+    let e = Env::new();
+    // requireForce off: git deletes without -f, so the shim must still judge it
+    let o = e.run("git -c clean.requireForce=false clean -d; echo code=$?", "no");
+    assert!(s(&o.stdout).contains("code=1"), "{} {}", s(&o.stdout), s(&o.stderr));
+    assert!(e.proj.join("old.txt").exists() && e.proj.join("olddir/a.txt").exists());
+    // same via the repo's own config
+    git(&e.proj, &["config", "clean.requireForce", "false"]);
+    let o = e.run("git clean; echo code=$?", "no");
+    assert!(s(&o.stdout).contains("code=1"), "{} {}", s(&o.stdout), s(&o.stderr));
+    assert!(e.proj.join("old.txt").exists());
+    git(&e.proj, &["config", "--unset", "clean.requireForce"]);
+    // an attached -e value containing 'n' is a pattern, not --dry-run
+    let o = e.run("git clean -f -enothing; echo code=$?", "no");
+    assert!(s(&o.stdout).contains("code=1"), "{} {}", s(&o.stdout), s(&o.stderr));
+    assert!(e.proj.join("old.txt").exists());
+    // default config, no -f: git refuses by itself, den stays out of the way
+    let o = e.run("git clean 2>&1; echo code=$?", "no");
+    assert!(s(&o.stdout).contains("code=128") && !s(&o.stdout).contains("den:"), "{}", s(&o.stdout));
+    // dry run still passes through
+    let o = e.run("git clean -n", "no");
+    assert!(s(&o.stdout).contains("Would remove old.txt"), "{}", s(&o.stdout));
+}
+
+#[test]
 fn run_propagates_exit_and_records() {
     let e = Env::new();
     let o = e.run("echo a > report_v2.md; mkdir -p out && echo b > out/x.txt; exit 7", "no");
@@ -230,14 +262,82 @@ fn clean_and_gc() {
     e.run("true", "no");
     e.run("true", "no");
     assert_eq!(std::fs::read_dir(e.home.join("sessions")).unwrap().count(), 2);
+    // stage 1: idle past tmp.expire → scratch dir goes, trash/snapshot/logs stay
     std::fs::write(e.root.join("global.toml"), "[tmp]\nexpire = \"0s\"\n").unwrap();
     std::thread::sleep(Duration::from_millis(1100));
+    let sd = e.session_dir();
+    let real_tmp = sd.join("tmp").canonicalize().unwrap();
+    let o = e.den(&["gc"]);
+    assert!(s(&o.stdout).contains("removed 0 session(s)") && s(&o.stdout).contains("tmp dir of 2"), "{}", s(&o.stdout));
+    assert!(!real_tmp.exists() && sd.join("meta.json").exists() && sd.join("snapshot/index").exists());
+    // stage 2: idle past session.expire → the whole folder
+    std::fs::write(e.root.join("global.toml"), "[tmp]\nexpire = \"0s\"\n[session]\nexpire = \"0s\"\n").unwrap();
     let o = e.den(&["gc"]);
     assert!(s(&o.stdout).contains("removed 2"), "{}", s(&o.stdout));
     e.run("true", "no");
     std::fs::remove_file(e.root.join("global.toml")).unwrap();
     let o = e.den(&["clean", "--ended"]);
     assert!(s(&o.stdout).contains("removed 1"));
+}
+
+#[test]
+fn snapshot_brings_back_overwritten_files() {
+    let e = Env::new();
+    std::fs::write(e.proj.join(".gitignore"), ".env\nbuild/\n").unwrap();
+    std::fs::write(e.proj.join(".env"), "SECRET=1").unwrap();
+    std::fs::create_dir_all(e.proj.join("build")).unwrap();
+    std::fs::write(e.proj.join("build/out.o"), "obj").unwrap();
+    std::fs::write(e.proj.join("clean.txt"), "c").unwrap();
+    git(&e.proj, &["add", "clean.txt", ".gitignore"]);
+    git(&e.proj, &["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "c"]);
+    std::fs::write(e.proj.join("tracked.txt"), "uncommitted work").unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    // none of these go through rm, so the delete guard never sees them
+    let o = e.run("echo x > old.txt; echo x > tracked.txt; echo x > .env; mv olddir/a.txt gone; echo x > clean.txt", "no");
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    assert!(s(&o.stderr).contains("3 file(s) with no git copy were modified and 1 deleted"), "{}", s(&o.stderr));
+    let snap = e.session_dir().join("snapshot/files");
+    assert_eq!(std::fs::read_to_string(snap.join("old.txt")).unwrap(), "old");
+    // git has clean tracked files; ignored dirs are build output
+    assert!(!snap.join("clean.txt").exists() && !snap.join("build").exists());
+    let show = s(&e.den(&["show", "last"]).stdout);
+    assert!(show.contains("modified  old.txt") && show.contains("deleted   olddir/a.txt"), "{show}");
+
+    // an existing file is not overwritten without --force
+    assert_ne!(e.den(&["restore", "--snapshot", "old.txt"]).status.code(), Some(0));
+    for f in ["old.txt", "tracked.txt", ".env"] {
+        let o = e.den(&["restore", "--snapshot", f, "--force"]);
+        assert!(o.status.success(), "{}", s(&o.stderr));
+    }
+    assert!(e.den(&["restore", "--snapshot", "olddir/a.txt"]).status.success());
+    assert_eq!(std::fs::read_to_string(e.proj.join("old.txt")).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(e.proj.join("tracked.txt")).unwrap(), "uncommitted work");
+    assert_eq!(std::fs::read_to_string(e.proj.join(".env")).unwrap(), "SECRET=1");
+    assert_eq!(std::fs::read_to_string(e.proj.join("olddir/a.txt")).unwrap(), "a");
+    assert_eq!(std::fs::read_to_string(e.proj.join("old.txt.den-replaced")).unwrap(), "x\n");
+    // the snapshot keeps its copy
+    assert!(snap.join("old.txt").exists());
+    assert_ne!(e.den(&["restore", "--snapshot", "clean.txt", "--force"]).status.code(), Some(0));
+}
+
+#[test]
+fn rewritten_file_still_counts_as_existing() {
+    let e = Env::new();
+    // write-then-rename (sed -i, most editors) gives old.txt a fresh
+    // birthtime; the snapshot index still knows it predates the session
+    let o = e.run("sed 's/old/new/' old.txt > t && mv t old.txt; rm old.txt; echo code=$?", "no");
+    assert!(s(&o.stdout).contains("code=1"), "{} {}", s(&o.stdout), s(&o.stderr));
+    assert!(s(&o.stderr).contains("[existing]"), "{}", s(&o.stderr));
+    assert!(e.proj.join("old.txt").exists());
+}
+
+#[test]
+fn snapshot_can_be_disabled() {
+    let e = Env::new();
+    std::fs::write(e.root.join("global.toml"), "[snapshot]\nenabled = false\n").unwrap();
+    e.run("true", "no");
+    assert!(!e.session_dir().join("snapshot/files/old.txt").exists());
+    assert!(s(&e.den(&["show", "last"]).stdout).contains("snapshot: none"));
 }
 
 #[test]
@@ -278,6 +378,140 @@ fn bad_config_fails_closed() {
     let o = e.run("touch n; echo 'delete = 5' > .den.toml; rm n; echo code=$?", "yes");
     assert!(s(&o.stdout).contains("code=1"), "{}", s(&o.stderr));
     assert!(e.proj.join("n").exists());
+}
+
+// ----------------------------------------------------------------- attach
+
+fn attach(e: &Env, agent: &str, key: &str, cmd: &str, confirm: &str) -> String {
+    let o = e
+        .cmd(&["attach", "--agent", agent, "--key", key, "--cmd", cmd])
+        .env("DEN_CONFIRM", confirm)
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    s(&o.stdout)
+}
+
+#[test]
+fn attach_is_one_session_per_agent_session() {
+    let e = Env::new();
+    let a = attach(&e, "alma", "thread-1", "ls", "no");
+    assert!(a.contains("export DEN_SESSION=") && a.contains("/shims"), "{a}");
+    assert_eq!(a, attach(&e, "alma", "thread-1", "ls", "no"), "same thread, same session");
+    assert_ne!(a, attach(&e, "alma", "thread-2", "ls", "no"));
+    assert_ne!(a, attach(&e, "other", "thread-1", "ls", "no"));
+    let ls = s(&e.den(&["ls"]).stdout);
+    assert_eq!(ls.matches("[alma]").count(), 2, "{ls}");
+    assert!(ls.contains("active"), "{ls}");
+}
+
+/// An agent running tool calls in parallel starts several shells at once.
+#[test]
+fn concurrent_attach_makes_one_session() {
+    let e = Env::new();
+    let kids: Vec<_> = (0..8)
+        .map(|_| {
+            e.cmd(&["attach", "--agent", "alma", "--key", "t"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let outs: Vec<String> = kids.into_iter().map(|k| s(&k.wait_with_output().unwrap().stdout)).collect();
+    assert!(outs[0].contains("export DEN_SESSION="));
+    assert!(outs.iter().all(|o| *o == outs[0]), "{outs:#?}");
+    let n = std::fs::read_dir(e.home.join("sessions")).unwrap().filter(|d| d.as_ref().unwrap().path().is_dir()).count();
+    assert_eq!(n, 1);
+}
+
+/// The hook and the shell snippet are two doors into the same room.
+#[test]
+fn attach_and_hook_share_the_claude_session() {
+    let e = Env::new();
+    hook(&e, ev(&e, "SessionStart", serde_json::json!({"source": "startup"})), None);
+    let a = attach(&e, "claude", "11112222-aaaa-bbbb-cccc-0123456789ab", "find . -delete", "no");
+    let id = e.session_dir().file_name().unwrap().to_string_lossy().into_owned();
+    // and claude's commands are its hook's business, not checked twice
+    assert!(a.contains(&format!("export DEN_SESSION='{id}'")), "{a}");
+    assert_eq!(std::fs::read_dir(e.home.join("sessions")).unwrap().count(), 1);
+}
+
+#[test]
+fn attach_checks_what_the_shim_cannot_see() {
+    let e = Env::new();
+    for c in ["find . -name '*.log' -delete", "/bin/rm old.txt", "git reset --hard"] {
+        let out = attach(&e, "alma", "t", c, "no");
+        assert!(out.contains("exit 126") && !out.contains("DEN_SESSION="), "{c}: {out}");
+        let out = attach(&e, "alma", "t", c, "yes");
+        assert!(out.contains("export DEN_SESSION=") && !out.contains("exit"), "{c}: {out}");
+    }
+    let log = std::fs::read_to_string(e.session_dir().join("deletes.log")).unwrap();
+    assert!(log.contains("attach_blocked") && log.contains("attach_allowed"), "{log}");
+}
+
+/// A session with no process of its own lives by its idle clock: the host
+/// app staying open for weeks must not keep every thread's files forever.
+#[test]
+fn attached_session_expires_by_idle_time() {
+    let e = Env::new();
+    attach(&e, "alma", "t", "ls", "no");
+    let sd = e.session_dir();
+    e.den(&["gc"]);
+    assert!(sd.join("meta.json").exists(), "fresh session collected");
+    std::fs::write(e.root.join("global.toml"), "[tmp]\nexpire = \"0s\"\n[session]\nexpire = \"0s\"\n").unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    e.den(&["gc"]);
+    assert!(!sd.exists(), "idle attached session kept");
+}
+
+/// End to end, the way an agent's Bash tool does it: a zsh that only knows
+/// the agent's own variable.
+#[test]
+fn shell_init_guards_an_agent_shell() {
+    let e = Env::new();
+    let zdot = e.root.join("zdot");
+    std::fs::create_dir_all(&zdot).unwrap();
+    std::fs::write(zdot.join(".zshenv"), "export KEEP=1\n").unwrap();
+    let o = e.cmd(&["init", "--shell"]).env("ZDOTDIR", &zdot).output().unwrap();
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    let zshenv = std::fs::read_to_string(zdot.join(".zshenv")).unwrap();
+    assert!(zshenv.starts_with("export KEEP=1\n") && zshenv.contains("shell-init.sh"), "{zshenv}");
+    assert_eq!(std::fs::read_to_string(zdot.join(".zshenv.den-bak")).unwrap(), "export KEEP=1\n");
+
+    let zsh = |script: &str, login: bool, thread: Option<&str>| {
+        let mut c = Command::new("/bin/zsh");
+        if login {
+            c.arg("-l");
+        }
+        c.arg("-c").arg(script).current_dir(&e.proj).env_clear();
+        c.env("HOME", &e.root).env("ZDOTDIR", &zdot).env("PATH", "/usr/bin:/bin");
+        c.env("DEN_HOME", &e.home).env("DEN_CONFIG", e.root.join("global.toml"));
+        c.env("DEN_TMP_ROOT", e.root.join("tmproot")).env("DEN_CONFIRM", "no");
+        if let Some(t) = thread {
+            c.env("ALMA_THREAD_ID", t);
+        }
+        c.output().unwrap()
+    };
+    // an ordinary shell is left alone
+    let o = zsh("echo S=${DEN_SESSION:-none}; whence -p rm", false, None);
+    assert_eq!(s(&o.stdout), "S=none\n/bin/rm\n", "{}", s(&o.stderr));
+    // an agent's shell: session env, shim first even after path_helper
+    for login in [false, true] {
+        let o = zsh("echo S=$DEN_SESSION T=$TMPDIR; whence -p rm; rm old.txt; touch n.txt; rm n.txt", login, Some("t1"));
+        let out = s(&o.stdout);
+        assert!(out.contains("-alma-t1 T=") && out.contains("/shims/rm"), "login={login}: {out} {}", s(&o.stderr));
+        assert!(e.proj.join("old.txt").exists(), "pre-existing file deleted (login={login})");
+        assert!(!e.proj.join("n.txt").exists());
+    }
+    // a delete the shim can't see never starts
+    let o = zsh("find . -name old.txt -delete; echo ran", true, Some("t1"));
+    assert_eq!(o.status.code(), Some(126), "{}", s(&o.stdout));
+    assert!(!s(&o.stdout).contains("ran") && e.proj.join("old.txt").exists());
+    assert!(s(&o.stderr).contains("den ["), "{}", s(&o.stderr));
+
+    let o = e.cmd(&["init", "--shell", "--uninstall"]).env("ZDOTDIR", &zdot).output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(std::fs::read_to_string(zdot.join(".zshenv")).unwrap(), "export KEEP=1\n");
 }
 
 // ------------------------------------------------------------------ hooks
@@ -355,9 +589,112 @@ fn hook_session_lifecycle() {
 }
 
 #[test]
+fn hook_resume_after_crash_survives_gc() {
+    let e = Env::new();
+    hook(&e, ev(&e, "SessionStart", serde_json::json!({"source": "startup"})), None);
+    let sd = e.session_dir();
+    // crashed long ago: no SessionEnd (end unset), agent pid gone, past tmp.expire
+    let meta = sd.join("meta.json");
+    let mut m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+    m["pid"] = serde_json::json!(0);
+    m["start"] = serde_json::json!(m["start"].as_f64().unwrap() - 10.0 * 86400.0);
+    std::fs::write(&meta, m.to_string()).unwrap();
+    let envf = e.root.join("claude-env.sh");
+    let o = hook(&e, ev(&e, "SessionStart", serde_json::json!({"source": "resume"})), Some(&envf));
+    assert!(o.status.success() && s(&o.stderr).is_empty(), "{}", s(&o.stderr));
+    assert!(sd.join("tmp").exists(), "resumed session must not be collected");
+    assert!(std::fs::read_to_string(&envf).unwrap().contains("export TMPDIR="));
+    let m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+    assert_ne!(m["pid"], 0);
+}
+
+#[test]
+fn hook_resume_recreates_missing_tmp() {
+    let e = Env::new();
+    hook(&e, ev(&e, "SessionStart", serde_json::json!({"source": "startup"})), None);
+    let sd = e.session_dir();
+    let real = sd.join("tmp").canonicalize().unwrap();
+    hook(&e, ev(&e, "SessionEnd", serde_json::json!({"reason": "exit"})), None);
+    // /tmp wiped at reboot, or gc dropped it after tmp.expire
+    std::fs::remove_dir_all(&real).unwrap();
+    let o = hook(&e, ev(&e, "SessionStart", serde_json::json!({"source": "resume"})), None);
+    assert!(o.status.success() && s(&o.stderr).is_empty(), "{}", s(&o.stderr));
+    assert!(real.is_dir(), "TMPDIR must exist again after resume");
+}
+
+#[test]
+fn recycled_pid_is_not_a_running_session() {
+    let e = Env::new();
+    hook(&e, ev(&e, "SessionStart", serde_json::json!({"source": "startup"})), None);
+    assert!(s(&e.den(&["ls"]).stdout).contains("running"));
+    // same pid, but it now belongs to a process started at another time
+    let meta = e.session_dir().join("meta.json");
+    let mut m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+    assert!(m["pid_start"].is_string());
+    m["pid_start"] = serde_json::json!("Thu Jan  1 00:00:00 1970");
+    std::fs::write(&meta, m.to_string()).unwrap();
+    let ls = s(&e.den(&["ls"]).stdout);
+    assert!(ls.contains("crashed") && !ls.contains("running"), "{ls}");
+}
+
+#[test]
+fn active_session_with_stale_pid_survives_gc() {
+    let e = Env::new();
+    hook(&e, ev(&e, "SessionStart", serde_json::json!({"source": "startup"})), None);
+    let sd = e.session_dir();
+    let meta = sd.join("meta.json");
+    let mut m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+    m["pid"] = serde_json::json!(0);
+    m["start"] = serde_json::json!(m["start"].as_f64().unwrap() - 30.0 * 86400.0);
+    std::fs::write(&meta, m.to_string()).unwrap();
+    // the agent is still working: each tool call is a heartbeat
+    hook(&e, ev(&e, "PreToolUse", serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "ls"}})), None);
+    e.den(&["gc"]);
+    assert!(sd.join("tmp").exists() && sd.join("meta.json").exists(), "in-use session collected");
+}
+
+/// Hooks installed while a session was already running (or a harness that
+/// ignores CLAUDE_ENV_FILE): no shim on PATH, so the hook has to bring the
+/// env along with each command.
+#[test]
+fn hook_guards_a_session_whose_env_was_never_injected() {
+    let e = Env::new();
+    std::fs::write(e.proj.join("old.txt"), "precious").unwrap();
+    let o = hook(
+        &e,
+        ev(&e, "PreToolUse", serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "rm old.txt; echo T=$TMPDIR"}})),
+        None,
+    );
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let cmd = v["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap().to_string();
+    assert!(cmd.ends_with("; rm old.txt; echo T=$TMPDIR"), "{cmd}");
+    // run it the way the Bash tool would: a shell that knows nothing of den
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&cmd)
+        .current_dir(&e.proj)
+        .env_remove("DEN_SESSION")
+        .env_remove("TMPDIR")
+        .env("PATH", "/usr/bin:/bin")
+        .env("DEN_HOME", &e.home)
+        .env("DEN_CONFIG", e.root.join("global.toml"))
+        .env("DEN_CONFIRM", "no")
+        .output()
+        .unwrap();
+    assert!(e.proj.join("old.txt").exists(), "pre-existing file deleted: {}", s(&out.stderr));
+    assert!(s(&out.stdout).contains("T=") && s(&out.stdout).contains("/tmp"), "{}", s(&out.stdout));
+}
+
+#[test]
 fn hook_pre_tool_use_rewrites_and_asks() {
     let e = Env::new();
     let bash = |c: &str| ev(&e, "PreToolUse", serde_json::json!({"tool_name": "Bash", "tool_input": {"command": c, "description": "d"}}));
+    let envf = e.root.join("claude-env");
+    hook(&e, ev(&e, "SessionStart", serde_json::json!({"source": "startup"})), Some(&envf));
+
+    // env already injected at SessionStart: plain commands pass untouched
+    let o = hook(&e, bash("ls"), None);
+    assert!(o.stdout.is_empty(), "{}", s(&o.stdout));
 
     let o = hook(&e, bash("/bin/rm -f old.txt"), None);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
@@ -405,7 +742,9 @@ fn init_agent_claude_merges_settings() {
     assert_eq!(pre.len(), 2, "{pre:?}");
     assert_eq!(pre[0]["hooks"][0]["command"], "rtk hook claude");
     assert_eq!(v["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
-    assert!(fake_home.join(".claude/settings.json.den-bak").exists());
+    // the backup is the pre-den file, even after the second install
+    let bak = std::fs::read_to_string(fake_home.join(".claude/settings.json.den-bak")).unwrap();
+    assert!(!bak.contains("hook claude\"}]}],\"SessionStart") && !bak.contains("SessionStart"), "{bak}");
     assert!(run(&["init", "--agent", "claude", "--uninstall"]).status.success());
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
@@ -505,4 +844,73 @@ fn claude_tmp_skips_running_session() {
     std::fs::write(&meta, m.to_string()).unwrap();
     e.den(&["gc"]);
     assert!(d.exists(), "dir of a running session must survive gc");
+}
+
+// ------------------------------------------------------------------ setup
+
+/// `den init` on a machine with Claude Code and zsh sets every part up,
+/// `den doctor` agrees, and `den init --uninstall` takes it all back out.
+#[test]
+fn init_sets_up_everything_and_doctor_checks_it() {
+    let e = Env::new();
+    let home = e.root.join("userhome");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(home.join(".zshenv"), "export KEEP=1\n").unwrap();
+    let bin_dir = Path::new(BIN).parent().unwrap();
+    let run = |args: &[&str]| {
+        e.cmd(args)
+            .env("SHELL", "/bin/zsh")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .output()
+            .unwrap()
+    };
+
+    let o = run(&["doctor"]);
+    assert_eq!(o.status.code(), Some(1), "{}", s(&o.stdout));
+
+    let o = run(&["init"]);
+    assert!(o.status.success(), "{}{}", s(&o.stdout), s(&o.stderr));
+    let out = s(&o.stdout);
+    for part in ["config", "shims", "claude", "shell", "skill"] {
+        assert!(out.contains(&format!("  {part}")), "{part} in {out}");
+    }
+    assert!(home.join(".claude/settings.json").exists());
+    assert!(std::fs::read_to_string(home.join(".zshenv")).unwrap().contains("shell-init.sh"));
+    assert!(home.join(".claude/skills/den/SKILL.md").exists());
+    assert!(home.join(".agents/skills/den/SKILL.md").exists());
+
+    let o = run(&["doctor"]);
+    let out = s(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    assert!(!out.contains("!!") && !out.contains("--"), "{out}");
+
+    // a config change the shell snippet hasn't picked up is reported
+    std::fs::write(e.root.join("global.toml"), "[agents.foo]\nkey_env = \"FOO_ID\"\n").unwrap();
+    let o = run(&["doctor"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(s(&o.stdout).contains("out of date"), "{}", s(&o.stdout));
+    assert!(run(&["init", "shell"]).status.success());
+    assert_eq!(run(&["doctor"]).status.code(), Some(0));
+
+    let o = run(&["init", "--uninstall"]);
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    assert_eq!(std::fs::read_to_string(home.join(".zshenv")).unwrap(), "export KEEP=1\n");
+    assert!(!home.join(".claude/skills/den").exists());
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".claude/settings.json")).unwrap()).unwrap();
+    assert!(v.get("hooks").is_none(), "{v}");
+}
+
+/// Skill goes to magpie's Library once magpie has taken it over.
+#[test]
+fn init_updates_the_skill_magpie_took_over() {
+    let e = Env::new();
+    let lib = e.root.join("userhome/.config/magpie/library/skills/den");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("SKILL.md"), "old").unwrap();
+    let o = e.cmd(&["init", "skill"]).output().unwrap();
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    assert!(s(&o.stdout).contains("magpie"), "{}", s(&o.stdout));
+    assert!(std::fs::read_to_string(lib.join("SKILL.md")).unwrap().contains("name: den"));
+    assert!(!e.root.join("userhome/.agents/skills/den").exists());
 }

@@ -45,16 +45,28 @@ pub struct SessDir {
     pub last: f64,
 }
 
-fn newest_mtime(p: &Path) -> f64 {
-    walkdir::WalkDir::new(p)
+/// (total file bytes, newest mtime) of a tree, in one walk.
+fn tree_stat(p: &Path) -> (u64, f64) {
+    let (mut bytes, mut last) = (0u64, 0f64);
+    for m in walkdir::WalkDir::new(p)
         .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter_map(|e| e.metadata().ok())
-        .filter_map(|m| m.modified().ok())
-        .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs_f64())
-        .fold(0.0, f64::max)
+    {
+        if m.is_file() {
+            bytes += m.len();
+        }
+        if let Some(t) = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+            last = last.max(t.as_secs_f64());
+        }
+    }
+    (bytes, last)
+}
+
+fn sess_dir(path: PathBuf, sid: String, project_slug: String) -> SessDir {
+    let (bytes, last) = tree_stat(&path);
+    SessDir { path, sid, project_slug, bytes, last }
 }
 
 pub fn session_dirs() -> Vec<SessDir> {
@@ -72,21 +84,29 @@ pub fn session_dirs() -> Vec<SessDir> {
             if !is_uuid(&name) || !e.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            let p = e.path();
-            out.push(SessDir {
-                bytes: dir_size(&p),
-                last: newest_mtime(&p),
-                sid: name,
-                project_slug: slug.file_name().to_string_lossy().into_owned(),
-                path: p,
-            });
+            out.push(sess_dir(e.path(), name, slug.file_name().to_string_lossy().into_owned()));
         }
     }
     out
 }
 
+/// The dir of one session: probes <root>/<slug>/<sid> instead of sizing
+/// every session dir (this runs inside the SessionEnd hook).
 pub fn find(sid: &str) -> Option<SessDir> {
-    session_dirs().into_iter().find(|d| d.sid == sid)
+    if !is_uuid(sid) {
+        return None;
+    }
+    let r = safe_root()?;
+    for slug in std::fs::read_dir(&r).ok()?.flatten() {
+        if !slug.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let p = slug.path().join(sid);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+            return Some(sess_dir(p, sid.to_string(), slug.file_name().to_string_lossy().into_owned()));
+        }
+    }
+    None
 }
 
 /// Items at the root that aren't project dirs (loose files, Claude internals).
@@ -101,8 +121,8 @@ pub fn loose() -> Vec<(PathBuf, u64, f64)> {
         if is_dir && name.starts_with('-') {
             continue;
         }
-        let bytes = if is_dir { dir_size(&p) } else { e.metadata().map(|m| m.len()).unwrap_or(0) };
-        out.push((p.clone(), bytes, newest_mtime(&p)));
+        let (bytes, last) = tree_stat(&p);
+        out.push((p, bytes, last));
     }
     out.sort_by_key(|x| std::cmp::Reverse(x.1));
     out

@@ -38,6 +38,75 @@ pub struct Config {
     pub delete: DeleteCfg,
     pub hook: HookCfg,
     pub claude_tmp: ClaudeTmpCfg,
+    pub session: SessionCfg,
+    pub snapshot: SnapshotCfg,
+    /// agents recognised from a shell (`den init shell`); merged over the
+    /// built-in table by `agents()`
+    pub agents: std::collections::BTreeMap<String, AgentCfg>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentCfg {
+    /// env var the agent gives its shells that holds its own session id;
+    /// "" switches the agent off
+    pub key_env: String,
+    /// env var with the pid of the agent process, when there is one per
+    /// session; without it the session's liveness is its idle time alone
+    pub pid_env: String,
+    /// check the shell's command for deletes the shim can't see; off for
+    /// agents whose own hook does that
+    pub analyze: bool,
+}
+
+impl Default for AgentCfg {
+    fn default() -> Self {
+        AgentCfg { key_env: String::new(), pid_env: String::new(), analyze: true }
+    }
+}
+
+impl Config {
+    pub fn agents(&self) -> std::collections::BTreeMap<String, AgentCfg> {
+        let mut t = std::collections::BTreeMap::new();
+        t.insert(
+            "claude".to_string(),
+            AgentCfg { key_env: "CLAUDE_CODE_SESSION_ID".into(), pid_env: "CLAUDE_PID".into(), analyze: false },
+        );
+        t.insert("alma".to_string(), AgentCfg { key_env: "ALMA_THREAD_ID".into(), ..Default::default() });
+        t.extend(self.agents.clone());
+        t
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionCfg {
+    /// idle time before the whole session folder (trash, snapshot, logs) is
+    /// removed. The scratch tmp dir goes earlier, after tmp.expire.
+    pub expire: String,
+}
+
+impl Default for SessionCfg {
+    fn default() -> Self {
+        SessionCfg { expire: "7d".into() }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SnapshotCfg {
+    /// keep a session-start copy of the files git can't give back
+    pub enabled: bool,
+    /// stop listing after this many files
+    pub max_files: usize,
+    /// total bytes of real copies when the filesystem can't clone
+    pub copy_limit: String,
+}
+
+impl Default for SnapshotCfg {
+    fn default() -> Self {
+        SnapshotCfg { enabled: true, max_files: 2000, copy_limit: "200M".into() }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -136,8 +205,26 @@ pub const DEFAULT_TOML: &str = r#"# den global config. A project can override an
 # session TMPDIR = <root>/<session-id>, linked from ~/.den/sessions/<id>/tmp
 # "" keeps it inside the session folder instead
 root = "/tmp/den"
-# ended sessions older than this are removed by `den gc` (runs on every `den run`)
+# a session's scratch tmp dir is removed once the session has been idle this
+# long (`den gc`, which also runs when sessions start and end)
 expire = "3d"
+
+[session]
+# the rest of the session folder (trash, snapshot, logs) is kept this long
+# after the session was last active, so `den restore` outlives the scratch files
+expire = "7d"
+
+[snapshot]
+# at session start, keep a copy of what git can't give back: uncommitted
+# changes, untracked files, ignored files up to 1M. Protects against
+# overwrites (mv, > file, sed -i), which the delete guard never sees.
+# Restore with `den restore --snapshot <path>`.
+enabled = true
+# stop after this many files
+max_files = 2000
+# copies are APFS clones (free); where cloning isn't possible, real copies
+# are made up to this total
+copy_limit = "200M"
 
 [delete]
 # action per class: allow | trash | confirm | deny
@@ -159,12 +246,21 @@ confirm_timeout = "60s"
 protected = ["~", "/", "~/Desktop", "~/Documents", "~/Downloads", "~/project", "~/Project", "~/.ssh", "~/.config"]
 
 [hook]
-# agent hooks (den init --agent claude)
+# agent hooks (den init claude)
 # deletes the shim can't see (find -delete, python os.remove, sudo rm, rsync --delete):
 # "ask" = the agent's own permission prompt | "deny" | "allow"
 opaque = "ask"
 # rewrite absolute /bin/rm, /usr/bin/git … to bare names so the shim catches them
 rewrite = true
+
+# Agents recognised from the shells they start (`den init shell`): no hook
+# API needed, just an env var that carries the agent's own session id.
+# Built in: claude ($CLAUDE_CODE_SESSION_ID), alma ($ALMA_THREAD_ID).
+# [agents.myagent]
+# key_env = "MYAGENT_SESSION_ID"
+# pid_env = ""       # var with the agent's pid, if it runs one process per session
+# analyze = true     # check commands for deletes the shim can't see (den's own dialog)
+# `den config --edit` puts a change here into effect; after editing by hand, run `den init shell`.
 
 [claude_tmp]
 # Claude Code's own temp area /tmp/claude-<uid>/<project>/<session-id>/ (task
@@ -216,6 +312,8 @@ pub fn load(project: Option<&Path>) -> Result<Config> {
     crate::util::parse_duration(&cfg.tmp.expire)?;
     crate::util::parse_duration(&cfg.delete.confirm_timeout)?;
     crate::util::parse_duration(&cfg.claude_tmp.expire)?;
+    crate::util::parse_duration(&cfg.session.expire)?;
+    crate::util::parse_size(&cfg.snapshot.copy_limit)?;
     if !["ask", "deny", "allow"].contains(&cfg.hook.opaque.as_str()) {
         anyhow::bail!("hook.opaque must be ask | deny | allow");
     }

@@ -43,6 +43,7 @@ pub struct Ctx {
     den_home: PathBuf,
     home: PathBuf,
     tracked: OnceCell<HashSet<PathBuf>>,
+    snapshot: OnceCell<HashSet<PathBuf>>,
 }
 
 pub struct Scan {
@@ -107,6 +108,7 @@ impl Ctx {
             den_home: canon(&den_home()),
             home: canon(&home_dir()),
             tracked: OnceCell::new(),
+            snapshot: OnceCell::new(),
         })
     }
 
@@ -129,6 +131,16 @@ impl Ctx {
                 _ => HashSet::new(),
             }
         })
+    }
+
+    /// Paths the session-start snapshot recorded as already existing.
+    fn in_snapshot(&self, p: &Path) -> bool {
+        self.snapshot
+            .get_or_init(|| match &self.session_dir {
+                Some(d) => crate::snapshot::existing(d, &self.project),
+                None => HashSet::new(),
+            })
+            .contains(p)
     }
 
     fn is_protected(&self, p: &Path) -> bool {
@@ -166,7 +178,8 @@ impl Ctx {
             // the tmp dir itself is den's; only its contents are the agent's
             return if p == t { Class::Protected } else { Class::OwnTmp };
         }
-        if self.tracked().contains(p) {
+        // existed at session start, even if a rewrite gave it a new birthtime
+        if self.tracked().contains(p) || self.in_snapshot(p) {
             return Class::Existing;
         }
         if let Some(bt) = birthtime(p)

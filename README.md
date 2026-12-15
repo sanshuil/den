@@ -2,39 +2,142 @@
 
 给 AI agent（Claude Code、Codex、Kiro、aider……）用的 **session 临时目录 + 删除守卫**。
 
-和 rtk 的路子一样：一个 Rust 单文件二进制，通过 `den init --agent claude` 装进 agent 自己的 hook，agent 本身一行都不用改。没有 hook 的 agent 用 `den run -- <agent>` 包一层。
+和 rtk 的路子一样：一个 Rust 单文件二进制，装进 agent 自己的 hook 或它启动的 shell，agent 本身一行都不用改。
 
-解决两件事：
+解决三件事：
 
 1. **临时文件乱**：每个 session 一个独立文件夹，`TMPDIR` 指过去。结束时报告这次在项目里新建了哪些文件，按 session 查看、清理、过期回收。
 2. **删除要有强提示**：session 里的 `rm` / `rmdir` / `unlink` / `git clean` 都会先判断删的是什么，再按配置放行、进回收站、弹 macOS 系统对话框确认，或者直接拒绝。
+3. **覆盖也能救回来**：session 开始时，给 git 救不回来的文件（未提交的改动、未跟踪文件、`.env` 这类被忽略的小文件）留一份快照。`mv`、`> file`、`sed -i` 这些不经过删除守卫的覆盖，用 `den restore --snapshot` 找回。
 
-## 接入方式（和 rtk 一样，装进 agent 的 hook）
+## 安装
+
+需要 macOS、zsh 和 Rust 工具链（`cargo`）。Linux 没有验证过：删除确认框只有 macOS 的实现，其他系统上需要确认的删除一律拒绝。
+
+### 三步装好
 
 ```bash
-cargo install --path .
-den init --agent claude        # 写进 ~/.claude/settings.json（会先备份），--project 只装到当前项目
+cargo install --git https://github.com/sanshuil/den   # 1. 装二进制到 ~/.cargo/bin/den
+den init                                              # 2. 自动配置本机用得上的全部
+den doctor                                            # 3. 检查，全部 ok 就装好了
 ```
+
+装完不用重启，新开的 agent session 就受保护了。已经在跑的 Claude Code session 也会生效：它的下一条 Bash 命令会自动带上 den 的环境。
+
+本地源码装：在仓库目录里把第 1 步换成 `cargo install --path .`。
+
+### `den init` 自动做了什么
+
+`den init` 先看本机有什么，再决定装哪些部分。装之前会把要改的文件备份成 `.den-bak`（只备份一次，保留的是 den 改动之前的版本）。
+
+| 部分 | 改了哪里 | 什么时候装 |
+|---|---|---|
+| config | `~/.config/den/config.toml`：已有就保留，只检查能不能解析 | 总是 |
+| shims | `~/.den/shims/{rm,rmdir,unlink,git,mktemp}`，都是指向 den 的软链，只在 den session 里生效 | 总是 |
+| `claude` | `~/.claude/settings.json` 加 SessionStart、PreToolUse(Bash)、SessionEnd 三个 hook，已有的 hook（rtk 等）不动 | 有 `~/.claude` 或 PATH 上有 `claude` |
+| `shell` | `~/.zshenv`、`~/.zprofile` 末尾各加一行，加载 `~/.den/shell-init.sh`；没有 hook 接口的 agent（如 Alma）靠它接入，见下面的"统一入口" | 有 zsh |
+| `skill` | 给 agent 看的 `SKILL.md`（编进了二进制）：magpie 已接管时更新 magpie Library 里那份，否则写到 `~/.agents/skills/den`；没装 magpie 时再写一份到 `~/.claude/skills/den` | 总是 |
+
+每一步都可以重复执行，所以重跑 `den init` 就是修复。
+
+### 检查：`den doctor`
+
+逐项输出 `ok`、`--`（没装）或 `!!`（坏了或过期）。有 `!!` 时退出码为 1，重跑 `den init` 修好。检查的项目：
+
+- PATH 上的 `den` 是不是正在运行的这个；
+- shim 和 hook 是否指向它（换了安装位置后会对不上）；
+- shell 片段是否跟上了配置里的 `[agents]`；
+- skill 是否比二进制里的旧；
+- 当前 shell 在不在 den session 里。
+
+### 升级
+
+```bash
+cargo install --git https://github.com/sanshuil/den --force
+den init      # 更新 shell 片段和 skill
+```
+
+### 只装一部分、改配置
+
+```bash
+den init claude shell          # 只装这几部分：claude、shell、skill 任选
+den init claude --project      # hook 只装到当前项目的 .claude/settings.local.json
+den config                     # 打印配置文件路径
+den config --edit              # 用 $EDITOR 打开，保存时校验；[agents] 改了自动同步 shell 片段
+```
+
+### 卸载
+
+```bash
+den init --uninstall           # 移除 hook、zsh 那两行、shell-init.sh、den 写的 skill
+den clean --ended              # 可选：清掉已结束的 session（含回收站）
+cargo uninstall den
+```
+
+magpie 已接管的那份 skill 由 magpie 管，需要在 magpie 的 Library 里删除。
+
+### Claude Code：hook
 
 装好后照常敲 `claude`，每个 Claude Code session 会自动得到自己的 den 文件夹。den 用到三个 hook：
 
 | hook | den 做什么 |
 |---|---|
-| SessionStart | 按 Claude 的 session_id 建好（或在 resume 时复用）session 文件夹，通过 `CLAUDE_ENV_FILE` 把 `TMPDIR` 和 shim 的 PATH 注入给 Bash 工具，并在上下文里提醒模型临时文件放到 `$TMPDIR` |
-| PreToolUse(Bash) | 把 `/bin/rm`、`/usr/bin/git` 这类绝对路径改写成 `rm`/`git`，让 shim 能拦到；shim 看不到的删除（`find -delete`、`sudo rm`、`python os.remove`、`rsync --delete`、`git reset --hard`、`git checkout .`、`git restore`、`git stash drop`）交给 Claude Code 自己的确认框（`hook.opaque = "ask"`，也可以设成 deny） |
+| SessionStart | 按 Claude 的 session_id 建好（或在 resume 时复用）session 文件夹并做快照，tmp 目录不在了就重建（重启后 `/tmp` 会被清空），通过 `CLAUDE_ENV_FILE` 把 `TMPDIR` 和 shim 的 PATH 注入给 Bash 工具，并在上下文里提醒模型临时文件放到 `$TMPDIR` |
+| PreToolUse(Bash) | 记一次心跳（gc 据此判断 session 闲置了多久）；把 `/bin/rm`、`/usr/bin/git` 这类绝对路径改写成 `rm`/`git`，让 shim 能拦到；shim 看不到的删除（`find -delete`、`sudo rm`、`python os.remove`、`rsync --delete`、`git reset --hard`、`git checkout .`、`git restore`、`git stash drop`）交给 Claude Code 自己的确认框（`hook.opaque = "ask"`，也可以设成 deny） |
 | SessionEnd | 统计这次在项目里新建的文件，关闭 session，打印总结，清掉过期的 session |
 
-hook 内部出错时不会挡住 agent，真正的拦截靠 shim 来兜底，shim 一律按拒绝处理。和 rtk 一起用也没问题，两个 PreToolUse hook 各自独立。
+hook 内部出错时不会挡住 agent，真正的拦截靠 shim 来兜底，shim 一律按拒绝处理。
 
-卸载：`den init --agent claude --uninstall`
+**环境没注入的 session**：装 hook 时已经在跑的 session 没经过 SessionStart，或者宿主不认 `CLAUDE_ENV_FILE`，这时 Bash 工具的 shell 里没有 shim。PreToolUse 发现 session 目录里没有 `env.injected` 标记，就在每条命令前加上 `. <session>/env.sh;`，shim 和 `TMPDIR` 按命令生效。
 
-**其他 agent**（Codex、aider、Kiro CLI……）暂时没有 hook 适配，先用包装的方式：
+**和 rtk 一起用**：两个 PreToolUse hook 各自独立。两边同时改写一条命令时只有一个改写生效：rtk 会改写的命令（`git status`、`git checkout`、`find` 等）在上面这种 session 里拿不到 den 的环境前缀。拦截不受影响：rtk 不改写 `rm` 和 `git clean`，其余有破坏性的 git 命令由 hook 直接给出 ask，`rtk git checkout -- .` 这种写法也会被识别。受影响的只有这些命令里的 `$TMPDIR`。
+
+**和 magpie 一起用**：magpie 的 Library 会把技能分发给它接管的每个 agent。`den init` 写的 skill（源文件在 `integrations/skill/den/`）告诉 agent 删除被拦了该怎么办、临时文件放哪、怎么恢复。交给 magpie 分发：
+
+```bash
+magpie library skill take-over den
+magpie library skill agents den claude,codex,opencode    # 想给哪些 agent
+```
+
+接管之后，`den init` 会直接更新 magpie Library 里那份。
+
+经 magpie 网关走的 Claude Code（终端、Orca）照常读 `~/.claude/settings.json`，hook 正常生效。magpie 自带的对话窗口用 `--setting-sources ""` 启动 Claude，不读用户的 hook，Bash 也是 magpie 自己的 MCP 工具，这类 session den 管不到。
+
+### 统一入口：任何 agent，靠它启动的 shell 接入
+
+den 的 session 由 `(agent, agent 自己的会话 id)` 确定。知道这两样的入口都会落到同一个 session：
+
+| 入口 | 怎么拿到这两样 | 适用 |
+|---|---|---|
+| `den hook claude` | hook 的 JSON | Claude Code |
+| `den attach`（shell 片段调用） | agent 给它的 shell 带的环境变量 | 没有 hook 接口的 agent：Alma 内置的 Bash 等 |
+| `den run -- <agent>` | den 自己启动 agent | 其余 |
+
+```bash
+den init shell                 # 写 ~/.den/shell-init.sh，并在 ~/.zshenv、~/.zprofile 各加一行（den init 已包含）
+den init shell --uninstall
+```
+
+片段只做几次 `[ -n "$VAR" ]`，认出 agent 才调用 den（实测每个 shell 多约 4ms），普通终端不受影响。认出之后这个 shell 拿到 session 的 `TMPDIR` 和 shim；它要执行的命令（`$ZSH_EXECUTION_STRING`）也会过一遍和 hook 相同的分析，shim 看不到的删除由 den 自己弹确认框，拒绝或超时则命令不执行（退出码 126）。
+
+内置认识 `claude`（`$CLAUDE_CODE_SESSION_ID`，它的命令分析交给 hook，不重复问）和 `alma`（`$ALMA_THREAD_ID`，一个对话一个 session）。加一个 agent 只要配置（`den config --edit` 保存后自动生效；手改的话重跑 `den init shell`）：
+
+```toml
+[agents.myagent]
+key_env = "MYAGENT_SESSION_ID"   # 带着 agent 会话 id 的环境变量
+pid_env = ""                     # agent 一个会话一个进程时，带它 pid 的变量
+analyze = true                   # 是否分析命令
+```
+
+没有自己进程的 session（宿主程序常驻，比如 Alma）没有"结束"这一刻，`den ls` 里显示 active / idle，只按闲置时间回收。
+
+**其他 agent**（Codex、aider、Kiro CLI……）如果它启动的 shell 里没有可识别的变量，用包装的方式：
 
 ```bash
 den run -- codex
 ```
 
-**由别的程序启动的 agent**（比如 Alma 内置的 coder）：
+**手动把一个 shell 放进 session**：
 
 ```bash
 eval "$(den env --name alma)"    # 当前 shell 进入一个新 session
@@ -48,6 +151,7 @@ den ls                       # 所有 session：来源、状态、tmp 大小、�
 den show last                # 某个 session 的详情（id、id 前缀/后缀、last）
 den restore path/to/file     # 从回收站恢复（找最近的那次）
 den restore --session <id> --all
+den restore --snapshot path/to/file [--force]   # 恢复成 session 开始时的样子
 den clean <id> | --older 3d | --ended
 den gc
 den check-delete <paths…>    # 只判断不删，输出 JSON
@@ -95,16 +199,37 @@ PreToolUse 不是对整条命令跑正则，而是先把命令解析一遍，只
       deletes.log      每一次删除判定（jsonl）
       created.txt      session 期间项目里新建的文件
       env.sh           进入这个 session 的 export 语句（hook 用）
+      snapshot/        session 开始时的快照：index（清单）、info.json、files/<相对路径>
+      seen             心跳文件，修改时间 = 最后一次活动
   shims/               rm rmdir unlink git mktemp → den
 ```
+
+## 快照：覆盖和改写的后悔药
+
+删除守卫只看得到删除。`mv a b`、`> file`、`cp` 覆盖、`sed -i`、agent 自己的写文件工具同样会丢数据，而且规则永远补不全。所以 den 不去拦这些，而是在 session 开始时把**没有别的副本**的文件留一份：
+
+| 留 | 不留 |
+|---|---|
+| 已跟踪但有未提交改动的文件 | 干净的已跟踪文件（git 里有） |
+| 未跟踪文件 | 被忽略的目录（`node_modules`、`target` 这类构建产物） |
+| 被忽略的单个文件，1M 以内（`.env`、本地配置） | 嵌套的 git 仓库 |
+
+- 在 APFS 上是 clone（`clonefile`），不复制数据，文件被改之前不占空间；2000 个文件实测约半秒。不能 clone 的文件系统上做真实拷贝，总量不超过 `snapshot.copy_limit`。
+- 文件数超过 `snapshot.max_files` 时先保未提交的改动，再保被忽略的小文件，最后才是未跟踪文件；`den show` 会标 partial。
+- session 结束的总结和 `den show` 会列出快照里哪些文件被改了、哪些被删了。
+- `den restore --snapshot <path>` 把文件恢复成 session 开始时的样子（默认取最近一个有这份文件的 session，`--session` 指定）。目标已存在时要加 `--force`，现有文件会留成 `<path>.den-replaced`。
+- 快照目录权限是 0700，跟着 session 一起过期。
+- 项目是 `$HOME` 或它的上级目录时不做快照。
+
+快照的清单同时用来判断“这个文件是不是 session 之前就有的”，见下一节。
 
 ## 删除怎么判定
 
 | 类别 | 含义 | 默认 |
 |---|---|---|
 | `own_tmp` | 本 session 的 tmp 目录里 | `allow` 真删 |
-| `created` | 本 session 新建的（看文件创建时间） | `trash` 进回收站 |
-| `existing` | session 开始前就有，或被 git 跟踪 | `confirm` 弹窗 |
+| `created` | 本 session 新建的（创建时间晚于 session 开始，且不在快照清单里） | `trash` 进回收站 |
+| `existing` | session 开始前就有：被 git 跟踪、在快照清单里，或创建时间更早 | `confirm` 弹窗 |
 | `outside` | 项目外、早就存在的文件 | `deny` 拒绝 |
 | 保护路径 | `/`、`~`、项目根及其上级、任何 `.git`、den 自己的数据、`protected` 列表 | 永远拒绝 |
 
@@ -122,7 +247,15 @@ PreToolUse 不是对整条命令跑正则，而是先把命令解析一遍，只
 ```toml
 [tmp]
 root = "/tmp/den"     # "" = 放在 session 文件夹里
-expire = "3d"
+expire = "3d"         # 闲置这么久，删掉 session 的 tmp 目录
+
+[session]
+expire = "7d"         # 闲置这么久，删掉整个 session（回收站、快照、日志）
+
+[snapshot]
+enabled = true
+max_files = 2000
+copy_limit = "200M"   # 不能 clone 时真实拷贝的总量上限
 
 [delete]
 own_tmp  = "allow"     # allow | trash | confirm | deny
@@ -136,13 +269,25 @@ protected = ["~", "/", "~/Desktop", "~/Documents", "~/Downloads", "~/project", "
 
 环境变量：`DEN_HOME`（默认 `~/.den`），`DEN_CONFIRM=yes|no`（跳过弹窗，用于 CI/测试）。
 
+## 过期回收
+
+`den gc`（session 开始和结束时也会自动跑）分两段，都按**最后一次活动**算闲置时间，而不是按开始时间：
+
+1. 闲置超过 `tmp.expire`：只删 tmp 目录。回收站、快照、日志还在，`den restore` 照常可用。
+2. 闲置超过 `session.expire`：删掉整个 session。
+
+还在运行的 session 永远不动。“在运行”要求记录的 pid 还活着，并且进程启动时间和记录的一致（防 pid 被别的进程复用）。就算 pid 判断错了，只要 agent 还在调用工具，心跳就会让它保持不过期。被清掉 tmp 的 session 再 resume 时，tmp 目录会重建。
+
 ## 局限
 
 - shim 只拦得到通过 PATH 调用的删除命令。装了 hook 的 agent 会补上绝对路径和常见的脚本删除写法，但用正则识别总会有漏网的，比如把 base64 编码过的脚本交给解释器去跑。
-- `created` 靠文件的创建时间（birthtime）判断。session 期间你自己手动新建的文件，也会被算成 session 产生的。
+- `created` 靠文件的创建时间（birthtime）加快照清单判断。session 期间你自己手动新建的文件、同一项目里别的并发 session 新建的文件，也会被算成本 session 产生的（进回收站，可恢复）。
+- 快照只在 session 开始时做一次，救回来的是那一刻的内容；session 期间新建又被覆盖的文件不在里面。快照清单被 `max_files` 截断时，清单外的文件退回只按创建时间判断。
+- `git clean -i`（交互模式）在 session 里直接拒绝。
 - macOS 自带的 `mktemp` 不读 `TMPDIR`，所以 den 也接管了 `mktemp`，自动补上 `-p $TMPDIR`。
 
 ## 后续
 
 - 更多 agent 的 hook 适配：Codex、Kiro、Cursor、Gemini CLI
+- 确认交给 agent 自己的权限提示（现在是 macOS 弹窗，SSH/远程环境下只能超时拒绝）
 - `--strict`：底层套 nono / sandbox-runtime，让已有文件在系统层面就不可删

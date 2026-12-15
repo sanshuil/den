@@ -17,7 +17,7 @@ pub fn dispatch(name: &str, args: Vec<OsString>) -> ! {
     if name == "mktemp" {
         exec_mktemp(in_session, args);
     }
-    if !in_session || (name == "git" && !is_git_clean_force(&args)) {
+    if !in_session || (name == "git" && !git_clean_deletes(&args)) {
         exec_real(name, &args);
     }
     let code = match run(name, &args) {
@@ -125,9 +125,12 @@ fn run(name: &str, args: &[OsString]) -> Result<i32> {
         Action::Trash => {
             let sd = ctx.session_dir.clone().unwrap();
             for t in &req.targets {
-                let dest = trash_one(&sd, t, &req.cmd)
-                    .with_context(|| format!("trash {}", t.display()))?;
-                let _ = dest;
+                // earlier targets may already be in the trash: record the
+                // attempt before bailing so deletes.log matches trash.jsonl
+                if let Err(e) = trash_one(&sd, t, &req.cmd) {
+                    log("trash_failed");
+                    return Err(e.context(format!("trash {}", t.display())));
+                }
                 if req.verbose {
                     println!("{}", ctx.display(t));
                 }
@@ -295,25 +298,57 @@ fn git_subcommand(args: &[OsString]) -> Option<usize> {
     None
 }
 
-fn is_git_clean_force(args: &[OsString]) -> bool {
+/// Flag letters of a short option cluster (`-fdx` → "fdx"). `-e` takes a
+/// value, so anything after an `e` is a pattern, not flags (`-fenode`).
+fn short_flags(s: &str) -> Option<&str> {
+    if !s.starts_with('-') || s.starts_with("--") || s.len() < 2 {
+        return None;
+    }
+    let f = &s[1..];
+    Some(f.find('e').map_or(f, |i| &f[..i]))
+}
+
+/// Would this git invocation delete files? True for `git clean` that is not
+/// a dry run and that git would actually carry out: with -f, with -i, or
+/// without either when clean.requireForce is off (`-c clean.requireForce=false`
+/// or the user's gitconfig).
+fn git_clean_deletes(args: &[OsString]) -> bool {
     let Some(i) = git_subcommand(args) else { return false };
     if args[i] != "clean" {
         return false;
     }
-    let mut force = false;
-    for a in &args[i + 1..] {
-        let s = a.to_string_lossy();
+    let (mut force, mut interactive) = (false, false);
+    let mut k = i + 1;
+    while k < args.len() {
+        let s = args[k].to_string_lossy();
+        k += 1;
         if s == "--" {
             break;
         }
-        if s == "--dry-run" || (s.starts_with('-') && !s.starts_with("--") && s.contains('n')) {
+        if s == "-e" || s == "--exclude" {
+            k += 1; // its value
+            continue;
+        }
+        let fl = short_flags(&s).unwrap_or("");
+        if s == "--dry-run" || fl.contains('n') {
             return false;
         }
-        if s == "--force" || (s.starts_with('-') && !s.starts_with("--") && s.contains('f')) {
-            force = true;
-        }
+        force |= s == "--force" || fl.contains('f');
+        interactive |= s == "--interactive" || fl.contains('i');
     }
-    force
+    force || interactive || !git_require_force(&args[..i])
+}
+
+/// clean.requireForce as git itself resolves it for these global options
+/// (-C, -c, --git-dir …). Defaults to true, like git.
+fn git_require_force(global: &[OsString]) -> bool {
+    let out = Command::new(find_real("git"))
+        .args(global)
+        .args(["config", "--type=bool", "--get", "clean.requireForce"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    !matches!(out, Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "false")
 }
 
 fn parse_git_clean(ctx: &Ctx, args: &[OsString]) -> Result<Req> {
@@ -329,13 +364,28 @@ fn parse_git_clean(ctx: &Ctx, args: &[OsString]) -> Result<Req> {
     let mut dry: Vec<OsString> = args[..=i].to_vec();
     dry.push("-n".into());
     // -q would silence the "Would remove" listing we rely on
+    let mut opts = true;
     for a in &args[i + 1..] {
         let s = a.to_string_lossy();
+        if !opts {
+            dry.push(a.clone());
+            continue;
+        }
+        if s == "--" {
+            opts = false;
+        }
+        if s == "--interactive" || short_flags(&s).is_some_and(|f| f.contains('i')) {
+            bail!("git clean -i is not supported inside a den session");
+        }
         if s == "--quiet" {
             continue;
         }
-        if s.starts_with('-') && !s.starts_with("--") && s.contains('q') {
-            let rest: String = s[1..].chars().filter(|c| *c != 'q').collect();
+        if let Some(fl) = short_flags(&s)
+            && fl.contains('q')
+        {
+            // drop q from the flag letters, keep an attached -e value as is
+            let rest: String = fl.chars().filter(|c| *c != 'q').collect();
+            let rest = format!("{rest}{}", &s[1 + fl.len()..]);
             if !rest.is_empty() {
                 dry.push(format!("-{rest}").into());
             }
@@ -419,14 +469,6 @@ fn as_escape(s: &str) -> String {
 }
 
 fn confirm(ctx: &Ctx, req: &Req, scan: &Scan) -> Result<bool> {
-    match std::env::var("DEN_CONFIRM").ok().as_deref() {
-        Some("yes") => return Ok(true),
-        Some("no") => return Ok(false),
-        _ => {}
-    }
-    if !cfg!(target_os = "macos") {
-        return Ok(false);
-    }
     let timeout = parse_duration(&ctx.cfg.delete.confirm_timeout)?.max(1.0) as u64;
     let mut list: Vec<String> = req.targets.iter().take(8).map(|p| ctx.display(p)).collect();
     if req.targets.len() > 8 {
@@ -447,9 +489,23 @@ fn confirm(ctx: &Ctx, req: &Req, scan: &Scan) -> Result<bool> {
         human_size(scan.bytes),
         list.join("\n"),
     );
+    Ok(dialog(&text, "Allow delete", timeout))
+}
+
+/// A blocking yes/no for the user; no answer, no GUI or any error is a no.
+/// DEN_CONFIRM=yes|no answers for them (tests, headless machines).
+pub fn dialog(text: &str, yes: &str, timeout: u64) -> bool {
+    match std::env::var("DEN_CONFIRM").ok().as_deref() {
+        Some("yes") => return true,
+        Some("no") => return false,
+        _ => {}
+    }
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
     let script = format!(
-        "display dialog \"{}\" with title \"den · delete confirmation\" buttons {{\"Block\", \"Allow delete\"}} default button \"Block\" cancel button \"Block\" with icon caution giving up after {timeout}",
-        as_escape(&text)
+        "display dialog \"{}\" with title \"den · delete confirmation\" buttons {{\"Block\", \"{yes}\"}} default button \"Block\" cancel button \"Block\" with icon caution giving up after {timeout}",
+        as_escape(text)
     );
     let out = Command::new("/usr/bin/osascript")
         .arg("-e")
@@ -457,11 +513,11 @@ fn confirm(ctx: &Ctx, req: &Req, scan: &Scan) -> Result<bool> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
-    Ok(match out {
+    match out {
         Ok(o) if o.status.success() => {
             let s = String::from_utf8_lossy(&o.stdout);
-            s.contains("button returned:Allow delete") && !s.contains("gave up:true")
+            s.contains(&format!("button returned:{yes}")) && !s.contains("gave up:true")
         }
         _ => false,
-    })
+    }
 }

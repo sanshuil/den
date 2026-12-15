@@ -129,6 +129,10 @@ fn ensure_session(sid: &str, cwd: &Path) -> Result<Session> {
         }
         return Ok(s);
     }
+    let _lock = session::lock()?;
+    if let Some(s) = session::find_agent("claude", sid) {
+        return Ok(s); // made meanwhile, by the shell snippet or a parallel hook
+    }
     let s = session::create_with(
         "claude",
         &["claude".to_string()],
@@ -141,14 +145,21 @@ fn ensure_session(sid: &str, cwd: &Path) -> Result<Session> {
     Ok(s)
 }
 
+/// Marker in the session dir: SessionStart wrote our env into CLAUDE_ENV_FILE.
+const ENV_INJECTED: &str = "env.injected";
+
 fn session_start(sid: &str, cwd: &Path) -> Result<Option<Value>> {
     let mut s = ensure_session(sid, cwd)?;
-    if s.meta.end.is_some() && s.meta.source == "claude" {
-        // resumed session
+    if s.meta.source == "claude" && !s.meta.running() {
+        // resumed session — ended cleanly, or crashed without a SessionEnd
+        // (end unset, pid dead). Either way it's live again; if we left the
+        // dead pid in place the gc below would treat it as expired.
         s.meta.end = None;
-        s.meta.pid = agent_pid();
+        s.meta.set_pid(agent_pid());
         s.save()?;
     }
+    s.touch();
+    s.ensure_tmp()?;
     // gc only after this session is registered as live, so a resumed
     // session's own Claude tmp dir is never collected
     let _ = crate::cmd::gc(false);
@@ -158,6 +169,9 @@ fn session_start(sid: &str, cwd: &Path) -> Result<Option<Value>> {
         use std::io::Write;
         let mut fh = std::fs::OpenOptions::new().create(true).append(true).open(&f)?;
         fh.write_all(env.as_bytes())?;
+        // the Bash tool's shell now carries the session env; without this
+        // marker PreToolUse sources env.sh in front of every command instead
+        std::fs::write(s.dir.join(ENV_INJECTED), b"")?;
     }
     let tmp = canon(&s.tmp());
     Ok(Some(json!({
@@ -201,16 +215,27 @@ fn pre_tool_use(v: &Value, sid: &str, cwd: &Path) -> Result<Option<Value>> {
         return Ok(None);
     };
     let s = ensure_session(sid, cwd)?;
+    s.touch();
     let cfg = crate::config::load(Some(Path::new(&s.meta.cwd)))?;
     let a = crate::analyze::analyze(cmd, cfg.hook.rewrite);
     let labels: Vec<&str> = a.findings.iter().map(|f| f.label).collect();
     let mut out = serde_json::Map::new();
     out.insert("hookEventName".into(), "PreToolUse".into());
     let mut reasons = Vec::new();
-    if let Some(r) = &a.rewritten {
+    // A session den first met mid-flight (hooks installed while it ran) or
+    // whose harness ignores CLAUDE_ENV_FILE has no shim on PATH and no
+    // TMPDIR: load the env per command, or "the shim checks rm" is a lie.
+    let bare = !s.dir.join(ENV_INJECTED).exists();
+    if a.rewritten.is_some() || bare {
+        let mut c = a.rewritten.clone().unwrap_or_else(|| cmd.to_string());
+        if bare {
+            c = format!(". {} 2>/dev/null; {c}", shell_quote(&s.dir.join("env.sh").to_string_lossy()));
+        }
         let mut input = v["tool_input"].clone();
-        input["command"] = Value::String(r.clone());
+        input["command"] = Value::String(c);
         out.insert("updatedInput".into(), input);
+    }
+    if a.rewritten.is_some() {
         reasons.push("den: absolute rm/git path rewritten so the delete guard applies".to_string());
     }
     if !a.findings.is_empty() && cfg.hook.opaque != "allow" {
@@ -238,10 +263,12 @@ fn pre_tool_use(v: &Value, sid: &str, cwd: &Path) -> Result<Option<Value>> {
             },
         );
     }
-    if reasons.is_empty() {
+    if out.len() == 1 {
         return Ok(None);
     }
-    out.insert("permissionDecisionReason".into(), reasons.join("\n").into());
+    if !reasons.is_empty() {
+        out.insert("permissionDecisionReason".into(), reasons.join("\n").into());
+    }
     Ok(Some(json!({ "hookSpecificOutput": Value::Object(out) })))
 }
 
@@ -257,6 +284,26 @@ fn is_den_hook(h: &Value) -> bool {
     h["command"]
         .as_str()
         .is_some_and(|c| c.contains("den") && c.ends_with(" hook claude"))
+}
+
+/// The den hook events present in a settings file, with their commands.
+pub fn installed_claude(settings: &Path) -> Vec<(&'static str, String)> {
+    let Ok(s) = std::fs::read_to_string(settings) else { return vec![] };
+    let Ok(root) = serde_json::from_str::<Value>(&s) else { return vec![] };
+    let mut found = vec![];
+    for (ev, _) in EVENTS {
+        let cmd = root["hooks"][*ev].as_array().into_iter().flatten().find_map(|e| {
+            e["hooks"].as_array()?.iter().find(|h| is_den_hook(h))?["command"].as_str().map(String::from)
+        });
+        if let Some(c) = cmd {
+            found.push((*ev, c));
+        }
+    }
+    found
+}
+
+pub fn claude_events() -> usize {
+    EVENTS.len()
 }
 
 /// Hooks JSON for Claude Code settings.
@@ -293,6 +340,11 @@ pub fn install_claude(settings: &Path, uninstall: bool) -> Result<String> {
         root["hooks"] = json!({});
     }
     let hooks = root["hooks"].as_object_mut().unwrap();
+    let had_den = EVENTS.iter().any(|(ev, _)| {
+        hooks.get(*ev).and_then(|a| a.as_array()).is_some_and(|arr| {
+            arr.iter().any(|e| e["hooks"].as_array().is_some_and(|hs| hs.iter().any(is_den_hook)))
+        })
+    });
     // drop any previous den entries
     for (ev, _) in EVENTS {
         if let Some(arr) = hooks.get_mut(*ev).and_then(|a| a.as_array_mut()) {
@@ -320,8 +372,12 @@ pub fn install_claude(settings: &Path, uninstall: bool) -> Result<String> {
         root.as_object_mut().unwrap().remove("hooks");
     }
     if settings.exists() {
+        // back up the den-free file; a re-install must not replace that
+        // backup with a copy that already carries den's hooks
         let bak = settings.with_extension("json.den-bak");
-        std::fs::copy(settings, &bak)?;
+        if !had_den || !bak.exists() {
+            std::fs::copy(settings, &bak)?;
+        }
     } else if let Some(p) = settings.parent() {
         std::fs::create_dir_all(p)?;
     }

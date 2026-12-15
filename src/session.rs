@@ -23,6 +23,9 @@ pub struct Meta {
     /// real tmp dir (absent = <session>/tmp, for older sessions)
     #[serde(default)]
     pub tmp: Option<String>,
+    /// start time of `pid` as ps reports it; guards against pid reuse
+    #[serde(default)]
+    pub pid_start: Option<String>,
 }
 
 fn default_source() -> String {
@@ -31,7 +34,18 @@ fn default_source() -> String {
 
 impl Meta {
     pub fn running(&self) -> bool {
-        self.end.is_none() && crate::util::pid_alive(self.pid)
+        self.end.is_none()
+            && crate::util::pid_alive(self.pid)
+            && match &self.pid_start {
+                // same pid, different process: the agent is gone
+                Some(t) => crate::util::proc_start(self.pid).as_deref() == Some(t),
+                None => true,
+            }
+    }
+
+    pub fn set_pid(&mut self, pid: u32) {
+        self.pid = pid;
+        self.pid_start = crate::util::proc_start(pid);
     }
 }
 
@@ -81,6 +95,64 @@ impl Session {
             Some(t) => PathBuf::from(t),
             None => self.dir.join("tmp"),
         }
+    }
+
+    /// Heartbeat: the agent just did something in this session.
+    pub fn touch(&self) {
+        let _ = std::fs::write(self.dir.join("seen"), "");
+    }
+
+    /// Last sign of life: start, end, or the latest heartbeat. gc measures
+    /// idleness from here, so a session that is in use is never "expired"
+    /// just because it started long ago or its recorded pid went stale.
+    pub fn last_active(&self) -> f64 {
+        let seen = std::fs::metadata(self.dir.join("seen"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0.0, |d| d.as_secs_f64());
+        self.meta.start.max(self.meta.end.unwrap_or(0.0)).max(seen)
+    }
+
+    /// Make sure the tmp dir exists. It can be gone while the session lives
+    /// on: /tmp is wiped at reboot, and gc drops it after tmp.expire.
+    pub fn ensure_tmp(&self) -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        let t = self.tmp();
+        if t.is_dir() {
+            return Ok(());
+        }
+        let link = self.dir.join("tmp");
+        if t == link || t.starts_with(crate::util::canon(&self.dir)) {
+            std::fs::create_dir_all(&link)?;
+            return Ok(());
+        }
+        prepare_tmp_root(t.parent().context("tmp dir has no parent")?)?;
+        std::fs::DirBuilder::new().mode(0o700).create(&t)
+            .with_context(|| format!("create {}", t.display()))?;
+        if std::fs::symlink_metadata(&link).is_err() {
+            std::os::unix::fs::symlink(&t, &link)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the scratch tmp dir but keep the session (trash, snapshot,
+    /// logs). Returns bytes freed.
+    pub fn purge_tmp(&self) -> Result<u64> {
+        let t = self.tmp();
+        let link = self.dir.join("tmp");
+        let inside = t == link || t.starts_with(crate::util::canon(&self.dir));
+        // external tmp dir: only ever remove a dir named after this session
+        let ours = inside || t.file_name().is_some_and(|n| n.to_string_lossy() == self.meta.id);
+        if !ours || !t.is_dir() {
+            return Ok(0);
+        }
+        let size = crate::util::dir_size(&t);
+        std::fs::remove_dir_all(&t).with_context(|| format!("remove {}", t.display()))?;
+        if !inside {
+            let _ = std::fs::remove_file(&link);
+        }
+        Ok(size)
     }
 
     pub fn trash_entries(&self) -> Vec<TrashEntry> {
@@ -143,6 +215,7 @@ pub fn create_with(
 ) -> Result<Session> {
     let root = sessions_dir();
     std::fs::create_dir_all(&root)?;
+    let cfg = crate::config::load(Some(cwd)).unwrap_or_default();
     let start = now();
     let stamp = crate::util::local_time(start, true);
     let name = sanitize(name);
@@ -161,7 +234,7 @@ pub fn create_with(
         let dir = root.join(&id);
         match std::fs::create_dir(&dir) {
             Ok(()) => {
-                let tmp = make_tmp(&dir, &id, cwd)?;
+                let tmp = make_tmp(&dir, &id, &cfg.tmp.root)?;
                 let s = Session {
                     dir,
                     meta: Meta {
@@ -176,9 +249,11 @@ pub fn create_with(
                         source: source.into(),
                         agent_session: agent_session.map(String::from),
                         tmp: Some(tmp.display().to_string()),
+                        pid_start: crate::util::proc_start(pid),
                     },
                 };
                 s.save()?;
+                crate::snapshot::take(&s.dir, cwd, &cfg);
                 return Ok(s);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -188,29 +263,32 @@ pub fn create_with(
     bail!("could not allocate session id")
 }
 
+/// The directory session tmp dirs live in: ours, and not writable by others.
+fn prepare_tmp_root(root: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(root)
+        .with_context(|| format!("create {}", root.display()))?;
+    let md = std::fs::metadata(root)?;
+    if md.uid() != unsafe { libc::getuid() } {
+        bail!("{} is owned by another user; set tmp.root in den config", root.display());
+    }
+    if md.permissions().mode() & 0o022 != 0 {
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Create the session tmp dir: <tmp.root>/<id> (0700) plus a `tmp` symlink in
 /// the session folder, or a plain <session>/tmp when tmp.root is "".
-fn make_tmp(dir: &Path, id: &str, cwd: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let root = crate::config::load(Some(cwd))
-        .map(|c| c.tmp.root)
-        .unwrap_or_else(|_| "/tmp/den".into());
+fn make_tmp(dir: &Path, id: &str, root: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
     if root.trim().is_empty() {
         let t = dir.join("tmp");
         std::fs::create_dir(&t)?;
         return Ok(crate::util::canon(&t));
     }
     let root = crate::util::expand_tilde(root.trim());
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root)
-        .with_context(|| format!("create {}", root.display()))?;
-    let md = std::fs::metadata(&root)?;
-    use std::os::unix::fs::MetadataExt;
-    if md.uid() != unsafe { libc::getuid() } {
-        bail!("{} is owned by another user; set tmp.root in den config", root.display());
-    }
-    if md.permissions().mode() & 0o022 != 0 {
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
-    }
+    prepare_tmp_root(&root)?;
     let t = root.join(id);
     std::fs::DirBuilder::new().mode(0o700).create(&t)
         .with_context(|| format!("create {}", t.display()))?;
@@ -246,6 +324,19 @@ pub fn find(q: &str) -> Result<Session> {
         1 => Ok(hits.into_iter().next().unwrap()),
         n => bail!("{n} sessions match {q:?}, be more specific"),
     }
+}
+
+/// Held while looking up and creating the session of an agent session, so
+/// two shells of one agent session starting together don't make two.
+pub fn lock() -> Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let home = crate::util::den_home();
+    std::fs::create_dir_all(&home)?;
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.join("sessions.lock"))?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(f)
 }
 
 /// Session previously created for this agent session id (e.g. on resume).
