@@ -360,16 +360,22 @@ fn check_delete_json() {
 }
 
 #[test]
-fn project_config_overrides() {
+fn project_config_only_tightens() {
     let e = Env::new();
-    std::fs::write(e.proj.join(".den.toml"), "[delete]\nexisting = \"deny\"\ncreated = \"allow\"\n").unwrap();
+    // existing: confirm → deny is stricter, taken. created: trash → allow and
+    // a higher bulk_threshold are looser, ignored.
+    std::fs::write(
+        e.proj.join(".den.toml"),
+        "[delete]\nexisting = \"deny\"\ncreated = \"allow\"\noutside = \"allow\"\nbulk_threshold = 100000\n",
+    )
+    .unwrap();
     std::thread::sleep(Duration::from_millis(1100));
     let o = e.run("rm old.txt; echo a=$?; touch n; rm n; echo b=$?", "yes");
     let out = s(&o.stdout);
     assert!(out.contains("a=1") && out.contains("b=0"), "{out}");
     assert!(e.proj.join("old.txt").exists());
-    // created=allow → really gone, not in trash
-    assert!(!e.session_dir().join("trash.jsonl").exists());
+    // created stays "trash": the file went to the trash, not away for good
+    assert!(e.session_dir().join("trash.jsonl").exists());
 }
 
 #[test]

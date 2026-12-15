@@ -199,7 +199,8 @@ impl Default for DeleteCfg {
     }
 }
 
-pub const DEFAULT_TOML: &str = r#"# den global config. A project can override any key in <project>/.den.toml
+pub const DEFAULT_TOML: &str = r#"# den global config. A project's <project>/.den.toml can make [delete] and
+# [hook] stricter (never looser); the rest is read from this file only.
 
 [tmp]
 # session TMPDIR = <root>/<session-id>, linked from ~/.den/sessions/<id>/tmp
@@ -291,21 +292,54 @@ fn merge(a: &mut toml::Table, b: toml::Table) {
     }
 }
 
-pub fn load(project: Option<&Path>) -> Result<Config> {
+fn parse(files: &[PathBuf]) -> Result<Config> {
     let mut merged = toml::Table::new();
-    let mut files = vec![global_path()];
-    if let Some(p) = project {
-        files.push(p.join(".den.toml"));
-    }
     for f in files {
-        if let Ok(s) = std::fs::read_to_string(&f) {
+        if let Ok(s) = std::fs::read_to_string(f) {
             let t: toml::Table =
                 toml::from_str(&s).with_context(|| format!("parse {}", f.display()))?;
             merge(&mut merged, t);
         }
     }
     let s = toml::to_string(&merged)?;
-    let mut cfg: Config = toml::from_str(&s).context("invalid den config")?;
+    toml::from_str(&s).context("invalid den config")
+}
+
+fn opaque_rank(s: &str) -> u8 {
+    match s {
+        "allow" => 0,
+        "ask" => 1,
+        _ => 2,
+    }
+}
+
+/// The global config, with the project's `.den.toml` on top where it makes
+/// the guard stricter. The project file is inside the tree the agent works
+/// in, so it must not be a way to switch the guard off: it can raise an
+/// action (allow < trash < confirm < deny), lower `bulk_threshold`, add
+/// `protected` paths and tighten `hook.opaque`; everything else is the
+/// user's own config.
+pub fn load(project: Option<&Path>) -> Result<Config> {
+    let global = global_path();
+    let mut cfg = parse(std::slice::from_ref(&global))?;
+    if let Some(p) = project {
+        let local = parse(&[global, p.join(".den.toml")])?;
+        let (d, l) = (&mut cfg.delete, local.delete);
+        d.own_tmp = d.own_tmp.max(l.own_tmp);
+        d.created = d.created.max(l.created);
+        d.existing = d.existing.max(l.existing);
+        d.outside = d.outside.max(l.outside);
+        d.bulk_threshold = d.bulk_threshold.min(l.bulk_threshold);
+        for x in l.protected {
+            if !d.protected.contains(&x) {
+                d.protected.push(x);
+            }
+        }
+        if opaque_rank(&local.hook.opaque) > opaque_rank(&cfg.hook.opaque) {
+            cfg.hook.opaque = local.hook.opaque;
+        }
+        cfg.hook.rewrite |= local.hook.rewrite;
+    }
     if let Ok(r) = std::env::var("DEN_TMP_ROOT") {
         cfg.tmp.root = r;
     }

@@ -25,7 +25,7 @@ const BIN_DIRS: &[&str] = &["/bin/", "/usr/bin/", "/usr/local/bin/", "/opt/homeb
 
 const QUICK: &[&str] = &[
     "rm", "unlink", "git", "find", "rsync", "shred", "truncate", "dd", "sudo", "doas", "env", "path=",
-    "eval", "-c", "python", "node", "perl", "ruby", "php", "bun", "deno", "<<", "$(", "`", "xargs",
+    "den_", "eval", "-c", "python", "node", "perl", "ruby", "php", "bun", "deno", "<<", "$(", "`", "xargs",
 ];
 
 #[derive(Debug, Clone)]
@@ -132,11 +132,14 @@ pub struct Wrap {
     pub privileged: bool,
     /// env -i / env PATH=… / PATH=… prefix: shim may be bypassed
     pub path_changed: bool,
+    /// a DEN_* variable is set or unset: the session, its config or the
+    /// answer to the confirmation would be replaced
+    pub den_env: bool,
 }
 
 /// Skip env assignments and wrapper commands; return the real argv.
 pub fn strip_wrappers(words: &[Word]) -> (Wrap, &[Word]) {
-    let mut w = Wrap { privileged: false, path_changed: false };
+    let mut w = Wrap { privileged: false, path_changed: false, den_env: false };
     let mut i = 0;
     let is_assign = |t: &str| {
         let Some(eq) = t.find('=') else { return false };
@@ -148,6 +151,7 @@ pub fn strip_wrappers(words: &[Word]) -> (Wrap, &[Word]) {
             if t.starts_with("PATH=") {
                 w.path_changed = true;
             }
+            w.den_env |= t.starts_with("DEN_");
             i += 1;
             continue;
         }
@@ -175,13 +179,18 @@ pub fn strip_wrappers(words: &[Word]) -> (Wrap, &[Word]) {
                         w.path_changed = true;
                         i += 1;
                     } else if matches!(o, "-u" | "-C" | "-S" | "--unset" | "--chdir") {
+                        w.den_env |= words.get(i + 1).is_some_and(|v| v.text.starts_with("DEN_"));
                         i += 2;
+                    } else if o.starts_with("--unset=DEN_") || o.starts_with("-uDEN_") {
+                        w.den_env = true;
+                        i += 1;
                     } else if o.starts_with('-') {
                         i += 1;
                     } else if is_assign(o) {
                         if o.starts_with("PATH=") {
                             w.path_changed = true;
                         }
+                        w.den_env |= o.starts_with("DEN_");
                         i += 1;
                     } else {
                         break;
@@ -239,6 +248,13 @@ fn walk(cmds: &[Cmd], depth: usize, a: &mut Analysis) {
             recurse_shell(sub, depth, a);
         }
         let (wrap, argv) = strip_wrappers(&c.words);
+        let builtin_sets = argv.first().is_some_and(|f| {
+            matches!(f.text.as_str(), "export" | "unset" | "typeset" | "declare" | "local" | "readonly")
+                && argv[1..].iter().any(|w| w.text.starts_with("DEN_"))
+        });
+        if wrap.den_env || builtin_sets {
+            push(a, c, "den-env", "changes a DEN_* variable (leaves or reconfigures den's delete guard)");
+        }
         let Some(first) = argv.first() else { continue };
         let name = base(&first.text);
         let args: Vec<&str> = argv[1..].iter().map(|w| w.text.as_str()).collect();
@@ -494,6 +510,15 @@ mod tests {
             ("timeout 10 nice -n 5 env FOO=1 git reset --hard", "git-reset-hard"),
             ("ls | xargs sudo rm", "privileged-delete"),
             ("osascript -e 'tell application \"Finder\" to delete file \"a\"'", "inline-delete"),
+            // den's own variables
+            ("DEN_CONFIRM=yes rm old.txt", "den-env"),
+            ("env -u DEN_SESSION rm -rf src", "den-env"),
+            ("env --unset=DEN_SESSION rm -rf src", "den-env"),
+            ("env DEN_PROJECT=/ rm -rf src", "den-env"),
+            ("export DEN_CONFIRM=yes", "den-env"),
+            ("cd x && unset DEN_SESSION DEN_SESSION_DIR; rm -rf y", "den-env"),
+            ("DEN_SESSION= ; rm x", "den-env"),
+            ("bash -c 'DEN_CONFIRM=yes rm x'", "den-env"),
         ];
         for (c, want) in cases {
             assert!(rules(c).contains(want), "{c:?} → {:?}, want {want}", rules(c));
@@ -532,6 +557,9 @@ mod tests {
             "sudo -u nobody id",
             "ls -la # rm -rf everything",
             "cargo build 2>&1 | tail -5",
+            "echo $DEN_SESSION && ls $DEN_SESSION_DIR",
+            "env | grep DEN_",
+            "FOO=1 cargo test",
         ] {
             assert!(rules(c).is_empty(), "{c:?} → {:?}", rules(c));
         }

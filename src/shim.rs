@@ -493,10 +493,12 @@ fn confirm(ctx: &Ctx, req: &Req, scan: &Scan) -> Result<bool> {
 }
 
 /// A blocking yes/no for the user; no answer, no GUI or any error is a no.
-/// DEN_CONFIRM=yes|no answers for them (tests, headless machines).
+/// DEN_CONFIRM=no answers for them (headless machines); =yes in test builds only.
 pub fn dialog(text: &str, yes: &str, timeout: u64) -> bool {
+    // "yes" would let the agent answer for the user (`DEN_CONFIRM=yes rm …`),
+    // so only test builds take it; "no" (headless machines) is always safe.
     match std::env::var("DEN_CONFIRM").ok().as_deref() {
-        Some("yes") => return true,
+        Some("yes") if cfg!(debug_assertions) => return true,
         Some("no") => return false,
         _ => {}
     }

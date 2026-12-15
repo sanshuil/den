@@ -225,7 +225,7 @@ PreToolUse 不是对整条命令跑正则，而是先把命令解析一遍，只
 
 ## 配置
 
-全局：`~/.config/den/config.toml`（可以用 `DEN_CONFIG` 改路径），项目里的 `.den.toml` 覆盖同名项。
+全局：`~/.config/den/config.toml`（可以用 `DEN_CONFIG` 改路径），项目里的 `.den.toml` 只能把 `[delete]` 和 `[hook]` 调得更严（动作只升不降：allow < trash < confirm < deny，`bulk_threshold` 取小的，`protected` 合并）；放宽的项和其它段都被忽略。这个文件在 agent 能写的目录里，所以不能拿它关掉守卫。
 
 ```toml
 [tmp]
@@ -250,7 +250,7 @@ confirm_timeout = "60s"
 protected = ["~", "/", "~/Desktop", "~/Documents", "~/Downloads", "~/project", "~/Project", "~/.ssh", "~/.config"]
 ```
 
-环境变量：`DEN_HOME`（默认 `~/.den`），`DEN_CONFIRM=yes|no`（跳过弹窗，用于 CI/测试）。
+环境变量：`DEN_HOME`（默认 `~/.den`），`DEN_CONFIRM=no`（不弹窗，直接拒绝，给无界面的机器用）。
 
 ## 过期回收
 
@@ -264,6 +264,7 @@ protected = ["~", "/", "~/Desktop", "~/Documents", "~/Downloads", "~/project", "
 ## 局限
 
 - shim 只拦得到通过 PATH 调用的删除命令。装了 hook 的 agent 会补上绝对路径和常见的脚本删除写法，但用正则识别总会有漏网的，比如把 base64 编码过的脚本交给解释器去跑。
+- den 防的是失手，不是存心绕过。装了 hook 时，改 `DEN_*` 变量的命令（`DEN_SESSION= rm …`、`env -u DEN_SESSION …`、`unset DEN_…`）会先问你；但单独一句 `export PATH=…` 把 shim 挪走不会被拦，没装 hook 的 agent 也没有这层检查。
 - `created` 靠文件的创建时间（birthtime）加快照清单判断。session 期间你自己手动新建的文件、同一项目里别的并发 session 新建的文件，也会被算成本 session 产生的（进回收站，可恢复）。
 - 快照只在 session 开始时做一次，救回来的是那一刻的内容；session 期间新建又被覆盖的文件不在里面。快照清单被 `max_files` 截断时，清单外的文件退回只按创建时间判断。
 - `git clean -i`（交互模式）在 session 里直接拒绝。
