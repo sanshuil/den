@@ -140,7 +140,7 @@ impl Ctx {
     fn in_snapshot(&self, p: &Path) -> bool {
         self.snapshot
             .get_or_init(|| match &self.session_dir {
-                Some(d) => crate::snapshot::existing(d, &self.project),
+                Some(d) => crate::recovery::snapshot::existing(d, &self.project),
                 None => HashSet::new(),
             })
             .contains(p)

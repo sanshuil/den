@@ -1,7 +1,19 @@
+//! Session manager: one session per agent run — its record under
+//! ~/.den/sessions/<id>, its private tmp dir, its lifecycle (create, find,
+//! attach again, end, gc) and which other sessions are alive.
+//!
+//! Layers, lowest first; a layer only uses the ones below it:
+//!   session  →  recovery (snapshot, trash, restore)
+//!            →  guard (classify, shim, analyzer, audit log)
+//!            →  agent (den run, hooks, shell attach, setup, reports)
+//! tests/layers.rs keeps it that way.
+
+pub mod claudetmp;
+pub mod gc;
+
 use crate::util::{now, sessions_dir};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,24 +59,6 @@ impl Meta {
         self.pid = pid;
         self.pid_start = crate::util::proc_start(pid);
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TrashEntry {
-    pub orig: String,
-    pub trashed: String,
-    pub time: f64,
-    pub cmd: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeleteLog {
-    pub time: f64,
-    pub cmd: String,
-    pub targets: Vec<String>,
-    pub class: String,
-    pub action: String,
-    pub result: String,
 }
 
 pub struct Session {
@@ -155,41 +149,11 @@ impl Session {
         Ok(size)
     }
 
-    pub fn trash_entries(&self) -> Vec<TrashEntry> {
-        read_jsonl(&self.dir.join("trash.jsonl"))
-    }
-
-    pub fn delete_logs(&self) -> Vec<DeleteLog> {
-        read_jsonl(&self.dir.join("deletes.log"))
-    }
-
     pub fn created(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.join("created.txt"))
             .map(|s| s.lines().map(String::from).filter(|l| !l.is_empty()).collect())
             .unwrap_or_default()
     }
-}
-
-pub fn read_jsonl<T: for<'de> Deserialize<'de>>(p: &Path) -> Vec<T> {
-    std::fs::read_to_string(p)
-        .map(|s| {
-            s.lines()
-                .filter_map(|l| serde_json::from_str(l).ok())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub fn append_jsonl<T: Serialize>(p: &Path, v: &T) -> Result<()> {
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(p)
-        .with_context(|| format!("open {}", p.display()))?;
-    let mut line = serde_json::to_vec(v)?;
-    line.push(b'\n');
-    f.write_all(&line)?;
-    Ok(())
 }
 
 fn sanitize(name: &str) -> String {
@@ -199,10 +163,6 @@ fn sanitize(name: &str) -> String {
         .take(24)
         .collect();
     if s.is_empty() { "session".into() } else { s }
-}
-
-pub fn create(name: &str, cmd: &[String], cwd: &Path) -> Result<Session> {
-    create_with(name, cmd, cwd, "run", None, std::process::id())
 }
 
 pub fn create_with(
@@ -253,7 +213,6 @@ pub fn create_with(
                     },
                 };
                 s.save()?;
-                crate::snapshot::take(&s.dir, cwd, &cfg);
                 return Ok(s);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

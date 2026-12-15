@@ -229,3 +229,25 @@ pub fn pid_alive(pid: u32) -> bool {
     let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
+
+pub fn read_jsonl<T: for<'de> serde::Deserialize<'de>>(p: &Path) -> Vec<T> {
+    std::fs::read_to_string(p)
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn append_jsonl<T: serde::Serialize>(p: &Path, v: &T) -> Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+        .map_err(|e| anyhow!("open {}: {e}", p.display()))?;
+    let mut line = serde_json::to_vec(v)?;
+    line.push(b'\n');
+    std::io::Write::write_all(&mut f, &line)?;
+    Ok(())
+}

@@ -15,7 +15,7 @@
 //! handled by the shim with session context. The hook only flags what the
 //! shim can't see, plus a few git commands that discard work.
 
-use crate::lex::{self, Cmd, Word};
+use crate::guard::lex::{self, Cmd, Word};
 
 const MAX_DEPTH: usize = 4;
 const MAX_LEN: usize = 64 * 1024;
@@ -290,7 +290,7 @@ fn walk(cmds: &[Cmd], depth: usize, a: &mut Analysis) {
         }
 
         rules(c, name, &args, &wrap, a);
-        crate::inline::check(c, name, &args, a);
+        crate::guard::inline::check(c, name, &args, a);
     }
 }
 

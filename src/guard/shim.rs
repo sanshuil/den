@@ -1,7 +1,7 @@
-use crate::classify::{Class, Ctx, Scan};
+use super::classify::{Class, Ctx, Scan};
 use crate::config::Action;
-use crate::session::{DeleteLog, TrashEntry, append_jsonl};
-use crate::util::{find_real, human_size, now, parse_duration, resolve};
+use super::audit::DeleteLog;
+use crate::util::{canon, find_real, human_size, now, parse_duration, resolve, shims_dir};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
@@ -105,8 +105,8 @@ fn run(name: &str, args: &[OsString]) -> Result<i32> {
         }
     }
     let log = |result: &str| {
-        let _ = append_jsonl(
-            &ctx.session_dir.as_ref().unwrap().join("deletes.log"),
+        super::audit::record(
+            ctx.session_dir.as_ref().unwrap(),
             &DeleteLog {
                 time: now(),
                 cmd: req.cmd.clone(),
@@ -127,7 +127,7 @@ fn run(name: &str, args: &[OsString]) -> Result<i32> {
             for t in &req.targets {
                 // earlier targets may already be in the trash: record the
                 // attempt before bailing so deletes.log matches trash.jsonl
-                if let Err(e) = trash_one(&sd, t, &req.cmd) {
+                if let Err(e) = crate::recovery::trash::put(&sd, t, &req.cmd) {
                     log("trash_failed");
                     return Err(e.context(format!("trash {}", t.display())));
                 }
@@ -417,53 +417,6 @@ fn parse_git_clean(ctx: &Ctx, args: &[OsString]) -> Result<Req> {
     })
 }
 
-fn trash_one(session_dir: &Path, p: &Path, cmd: &str) -> Result<PathBuf> {
-    let rel = p.strip_prefix("/").unwrap_or(p);
-    let mut dest = session_dir.join("trash/abs").join(rel);
-    if std::fs::symlink_metadata(&dest).is_ok() {
-        let mut n = 1;
-        loop {
-            let mut name = dest.file_name().unwrap_or_default().to_os_string();
-            name.push(format!(".den{n}"));
-            let cand = dest.with_file_name(name);
-            if std::fs::symlink_metadata(&cand).is_err() {
-                dest = cand;
-                break;
-            }
-            n += 1;
-        }
-    }
-    std::fs::create_dir_all(dest.parent().unwrap())?;
-    if let Err(e) = std::fs::rename(p, &dest) {
-        if e.raw_os_error() != Some(libc::EXDEV) {
-            return Err(e.into());
-        }
-        let st = Command::new("/bin/cp")
-            .arg("-RPp")
-            .arg(p)
-            .arg(&dest)
-            .status()?;
-        if !st.success() {
-            bail!("copy to trash failed");
-        }
-        if std::fs::symlink_metadata(p)?.is_dir() {
-            std::fs::remove_dir_all(p)?;
-        } else {
-            std::fs::remove_file(p)?;
-        }
-    }
-    append_jsonl(
-        &session_dir.join("trash.jsonl"),
-        &TrashEntry {
-            orig: p.display().to_string(),
-            trashed: dest.display().to_string(),
-            time: now(),
-            cmd: cmd.into(),
-        },
-    )?;
-    Ok(dest)
-}
-
 fn as_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -522,4 +475,24 @@ pub fn dialog(text: &str, yes: &str, timeout: u64) -> bool {
         }
         _ => false,
     }
+}
+
+/// Point ~/.den/shims/{rm,…} at this binary.
+pub fn ensure_shims() -> Result<PathBuf> {
+    let dir = shims_dir();
+    std::fs::create_dir_all(&dir)?;
+    let me = canon(&std::env::current_exe().context("current_exe")?);
+    for name in SHIMS {
+        let link = dir.join(name);
+        if std::fs::read_link(&link).ok().as_deref() == Some(me.as_path()) {
+            continue;
+        }
+        // several shells start at once: build aside, then rename over (atomic)
+        let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(&me, &tmp)
+            .with_context(|| format!("symlink {}", tmp.display()))?;
+        std::fs::rename(&tmp, &link).with_context(|| format!("rename to {}", link.display()))?;
+    }
+    Ok(dir)
 }

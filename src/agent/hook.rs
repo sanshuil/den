@@ -11,7 +11,8 @@
 //! Hook failures never block the agent (exit 0, message on stderr); the shim
 //! stays the fail-closed layer.
 
-use crate::session::{self, DeleteLog, Session, append_jsonl};
+use crate::guard::audit::{self, DeleteLog};
+use crate::session::{self, Session};
 use crate::util::{canon, den_home, now};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -68,7 +69,7 @@ fn shell_quote(s: &str) -> String {
 
 /// Shell snippet that puts a shell into the session.
 pub fn env_script(s: &Session) -> Result<String> {
-    let shims = canon(&crate::cmd::ensure_shims()?);
+    let shims = canon(&crate::guard::shim::ensure_shims()?);
     let dir = canon(&s.dir);
     let tmp = canon(&s.tmp());
     let mut out = String::new();
@@ -133,7 +134,7 @@ fn ensure_session(sid: &str, cwd: &Path) -> Result<Session> {
     if let Some(s) = session::find_agent("claude", sid) {
         return Ok(s); // made meanwhile, by the shell snippet or a parallel hook
     }
-    let s = session::create_with(
+    let s = super::open_session(
         "claude",
         &["claude".to_string()],
         &canon(cwd),
@@ -162,7 +163,7 @@ fn session_start(sid: &str, cwd: &Path) -> Result<Option<Value>> {
     s.ensure_tmp()?;
     // gc only after this session is registered as live, so a resumed
     // session's own Claude tmp dir is never collected
-    let _ = crate::cmd::gc(false);
+    let _ = crate::session::gc::gc(false);
     let env = env_script(&s)?;
     std::fs::write(s.dir.join("env.sh"), &env)?;
     if let Some(f) = std::env::var_os("CLAUDE_ENV_FILE").filter(|f| !f.is_empty()) {
@@ -193,15 +194,15 @@ fn session_end(sid: &str) -> Result<Option<Value>> {
     if s.meta.source != "claude" {
         return Ok(None); // owned by `den run`, which closes it itself
     }
-    let created = crate::cmd::created_files(Path::new(&s.meta.cwd), s.meta.start, &den_home());
+    let created = crate::agent::run::created_files(Path::new(&s.meta.cwd), s.meta.start, &den_home());
     std::fs::write(s.dir.join("created.txt"), created.join("\n"))?;
     s.meta.end = Some(now());
     s.save()?;
-    crate::cmd::summary(&s, &created);
-    if let Some(d) = crate::claudetmp::find(sid) {
+    crate::agent::run::summary(&s, &created);
+    if let Some(d) = crate::session::claudetmp::find(sid) {
         eprintln!("den: Claude tmp for this session: {} ({})", d.path.display(), crate::util::human_size(d.bytes));
     }
-    let _ = crate::cmd::gc(false);
+    let _ = crate::session::gc::gc(false);
     Ok(None)
 }
 
@@ -217,7 +218,7 @@ fn pre_tool_use(v: &Value, sid: &str, cwd: &Path) -> Result<Option<Value>> {
     let s = ensure_session(sid, cwd)?;
     s.touch();
     let cfg = crate::config::load(Some(Path::new(&s.meta.cwd)))?;
-    let a = crate::analyze::analyze(cmd, cfg.hook.rewrite);
+    let a = crate::guard::analyze::analyze(cmd, cfg.hook.rewrite);
     let labels: Vec<&str> = a.findings.iter().map(|f| f.label).collect();
     let mut out = serde_json::Map::new();
     out.insert("hookEventName".into(), "PreToolUse".into());
@@ -251,8 +252,8 @@ fn pre_tool_use(v: &Value, sid: &str, cwd: &Path) -> Result<Option<Value>> {
                 "Approve only if you expect this deletion."
             }
         ));
-        let _ = append_jsonl(
-            &s.dir.join("deletes.log"),
+        audit::record(
+            &s.dir,
             &DeleteLog {
                 time: now(),
                 cmd: cmd.chars().take(300).collect(),

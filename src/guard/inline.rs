@@ -7,8 +7,8 @@
 //! caught by den's shim with session context, so it is left alone.
 //! Comments are stripped first so `# os.remove is dangerous` doesn't trip it.
 
-use crate::analyze::{Analysis, push};
-use crate::lex::Cmd;
+use crate::guard::analyze::{Analysis, push};
+use crate::guard::lex::Cmd;
 use regex::Regex;
 use std::sync::LazyLock;
 

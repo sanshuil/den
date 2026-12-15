@@ -12,14 +12,14 @@
 //! Every step is idempotent, so re-running `den init` is also how to repair
 //! what `den doctor` reports.
 
-use crate::attach::{self, tilde};
+use crate::agent::attach::{self, tilde};
 use crate::config;
-use crate::shim::SHIMS;
+use crate::guard::shim::SHIMS;
 use crate::util::{canon, home_dir, shims_dir};
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
-pub const SKILL: &str = include_str!("../integrations/skill/den/SKILL.md");
+pub const SKILL: &str = include_str!("../../integrations/skill/den/SKILL.md");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
@@ -164,13 +164,13 @@ pub fn init(parts: Vec<String>, project: bool, uninstall: bool) -> Result<()> {
             std::fs::write(&p, config::DEFAULT_TOML)?;
             line("config", &format!("{} (new)", tilde(&p)));
         }
-        line("shims", &tilde(&crate::cmd::ensure_shims()?));
+        line("shims", &tilde(&crate::guard::shim::ensure_shims()?));
     }
     for part in &chosen {
         let msg = match part {
             Part::Claude => {
                 let settings = claude_settings(project)?;
-                crate::hook::install_claude(&settings, uninstall)?;
+                crate::agent::hook::install_claude(&settings, uninstall)?;
                 if uninstall {
                     format!("removed from {}", tilde(&settings))
                 } else {
@@ -252,11 +252,11 @@ pub fn doctor() -> Result<i32> {
     });
 
     let settings = claude_settings(false)?;
-    let found = crate::hook::installed_claude(&settings);
+    let found = crate::agent::hook::installed_claude(&settings);
     let want = format!("{} hook claude", attach::shell_quote(&me.display().to_string()));
     out.push(if found.is_empty() {
         check("claude", St::Off, format!("no den hooks in {}", tilde(&settings)))
-    } else if found.len() < crate::hook::claude_events() {
+    } else if found.len() < crate::agent::hook::claude_events() {
         let have: Vec<&str> = found.iter().map(|(e, _)| *e).collect();
         check("claude", St::Bad, format!("only {} in {}", have.join(", "), tilde(&settings)))
     } else if found.iter().any(|(_, c)| *c != want) {

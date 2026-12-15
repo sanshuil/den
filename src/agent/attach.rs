@@ -14,7 +14,8 @@
 //! no — a message and `exit`.
 
 use crate::config::Config;
-use crate::session::{self, DeleteLog, Session, append_jsonl};
+use crate::guard::audit::{self, DeleteLog};
+use crate::session::{self, Session};
 use crate::util::{canon, den_home, home_dir, now};
 use anyhow::{Context, Result, bail};
 use std::io::Read;
@@ -34,7 +35,7 @@ pub fn session(agent: &str, key: &str, cwd: &Path, pid: u32) -> Result<Session> 
             let _lock = session::lock()?;
             match session::find_agent(agent, key) {
                 Some(s) => s,
-                None => session::create_with(agent, &[agent.to_string()], &canon(cwd), agent, Some(key), pid)?,
+                None => super::open_session(agent, &[agent.to_string()], &canon(cwd), agent, Some(key), pid)?,
             }
         }
     };
@@ -48,7 +49,7 @@ pub fn session(agent: &str, key: &str, cwd: &Path, pid: u32) -> Result<Session> 
     s.ensure_tmp()?;
     let env = s.dir.join("env.sh");
     if !env.exists() {
-        std::fs::write(env, crate::hook::env_script(&s)?)?;
+        std::fs::write(env, crate::agent::hook::env_script(&s)?)?;
     }
     Ok(s)
 }
@@ -86,7 +87,7 @@ fn attach(agent: &str, key: &str, pid: u32, cmd: Option<String>) -> Result<Strin
     {
         return Ok(refusal);
     }
-    crate::hook::env_script(&s)
+    crate::agent::hook::env_script(&s)
 }
 
 /// What the hook does for Claude, for agents without one: deletes the shim
@@ -95,7 +96,7 @@ fn check_command(s: &Session, cfg: &Config, cmd: &str) -> Option<String> {
     if cfg.hook.opaque == "allow" {
         return None;
     }
-    let a = crate::analyze::analyze(cmd, true);
+    let a = crate::guard::analyze::analyze(cmd, true);
     let mut labels: Vec<&str> = a.findings.iter().map(|f| f.label).collect();
     if a.rewritten.is_some() {
         // a hook would rewrite it; a shell that already has its command can't
@@ -107,7 +108,7 @@ fn check_command(s: &Session, cfg: &Config, cmd: &str) -> Option<String> {
     let allowed = cfg.hook.opaque == "ask" && {
         let timeout = crate::util::parse_duration(&cfg.delete.confirm_timeout).unwrap_or(60.0).max(1.0) as u64;
         let shown: String = cmd.chars().take(600).collect();
-        crate::shim::dialog(
+        crate::guard::shim::dialog(
             &format!(
                 "An agent wants to run a command that can delete or discard files outside den's guard.\n\nSession: {}\nProject: {}\n\n{}\n\nCommand:\n{shown}\n\nNo answer in {timeout}s = blocked.",
                 s.meta.id,
@@ -122,8 +123,8 @@ fn check_command(s: &Session, cfg: &Config, cmd: &str) -> Option<String> {
     if a.rewritten.is_some() {
         rules.push("absolute-path");
     }
-    let _ = append_jsonl(
-        &s.dir.join("deletes.log"),
+    audit::record(
+        &s.dir,
         &DeleteLog {
             time: now(),
             cmd: cmd.chars().take(300).collect(),
@@ -265,7 +266,7 @@ pub fn install_shell(uninstall: bool) -> Result<String> {
         });
     }
     let cfg = crate::config::load(None)?;
-    crate::cmd::ensure_shims()?;
+    crate::guard::shim::ensure_shims()?;
     std::fs::write(&script, current_script(&cfg)?)?;
     let names: Vec<String> =
         cfg.agents().into_iter().filter(|(_, a)| !a.key_env.is_empty()).map(|(n, _)| n).collect();

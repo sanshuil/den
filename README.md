@@ -261,6 +261,19 @@ protected = ["~", "/", "~/Desktop", "~/Documents", "~/Downloads", "~/project", "
 
 还在运行的 session 永远不动。“在运行”要求记录的 pid 还活着，并且进程启动时间和记录的一致（防 pid 被别的进程复用）。就算 pid 判断错了，只要 agent 还在调用工具，心跳就会让它保持不过期。被清掉 tmp 的 session 再 resume 时，tmp 目录会重建。
 
+## 代码结构
+
+四层，上层只能用下层（`tests/layers.rs` 检查）：
+
+| 层 | 目录 | 负责 |
+|---|---|---|
+| Session Manager | `src/session/` | session 记录、临时目录、生命周期、gc、并发 session 查询 |
+| File Recovery | `src/recovery/` | 快照、回收站、`den restore` |
+| File Guard | `src/guard/` | 删除分级、shim、命令静态分析、删除日志 |
+| 接入与命令 | `src/agent/` | `den run`/`env`、Claude Code hook、shell 接入、`den init`/`doctor`、`ls`/`show` |
+
+`config.rs`、`util.rs` 在最底下，谁都能用。
+
 ## 局限
 
 - shim 只拦得到通过 PATH 调用的删除命令。装了 hook 的 agent 会补上绝对路径和常见的脚本删除写法，但用正则识别总会有漏网的，比如把 base64 编码过的脚本交给解释器去跑。

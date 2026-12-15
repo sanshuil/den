@@ -1,17 +1,13 @@
-mod analyze;
-mod attach;
-mod classify;
-mod claudetmp;
-mod cmd;
+mod agent;
 mod config;
-mod hook;
-mod inline;
-mod lex;
+mod guard;
+mod recovery;
 mod session;
-mod shim;
-mod setup;
-mod snapshot;
 mod util;
+
+use agent::{attach, hook, report, run, setup};
+use guard::{analyze, shim};
+use session::claudetmp;
 
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
@@ -158,11 +154,11 @@ fn main() {
 
     let cli = Cli::parse();
     let res = match cli.cmd {
-        Cmd::Run { name, cmd } => cmd::run(name, cmd),
-        Cmd::Ls => cmd::ls().map(|_| 0),
-        Cmd::Show { id } => cmd::show(&id).map(|_| 0),
-        Cmd::Clean { id, older, ended } => cmd::clean(id, older, ended).map(|_| 0),
-        Cmd::Gc => cmd::gc(true).map(|_| 0),
+        Cmd::Run { name, cmd } => run::run(name, cmd),
+        Cmd::Ls => report::ls().map(|_| 0),
+        Cmd::Show { id } => report::show(&id).map(|_| 0),
+        Cmd::Clean { id, older, ended } => session::gc::clean(id, older, ended).map(|_| 0),
+        Cmd::Gc => session::gc::gc(true).map(|_| 0),
         Cmd::Restore {
             path,
             session,
@@ -170,12 +166,12 @@ fn main() {
             force,
             snapshot,
         } => if snapshot {
-            cmd::restore_snapshot(path, session, force)
+            recovery::restore::from_snapshot(path, session, force)
         } else {
-            cmd::restore(path, session, all, force)
+            recovery::restore::from_trash(path, session, all, force)
         }
         .map(|_| 0),
-        Cmd::CheckDelete { paths } => cmd::check_delete(paths),
+        Cmd::CheckDelete { paths } => guard::check_delete(paths),
         Cmd::Init {
             mut parts,
             project,
@@ -199,8 +195,8 @@ fn main() {
         Cmd::Config { edit } => setup::config_cmd(edit).map(|_| 0),
         Cmd::Hook { agent } => Ok(hook::run(&agent)),
         Cmd::Attach { agent, key, pid, cmd } => Ok(attach::run(&agent, &key, pid, cmd)),
-        Cmd::Env { name, id } => cmd::env(name, id).map(|_| 0),
-        Cmd::End { id } => cmd::end(&id).map(|_| 0),
+        Cmd::Env { name, id } => run::env(name, id).map(|_| 0),
+        Cmd::End { id } => run::end(&id).map(|_| 0),
         Cmd::ClaudeTmp { clean, dry_run, older } => claudetmp::report(clean, older, dry_run).map(|_| 0),
         Cmd::Explain { command } => {
             let c = command.join(" ");
