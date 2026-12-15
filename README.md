@@ -12,69 +12,52 @@
 
 ## 安装
 
-需要 macOS、zsh 和 Rust 工具链（`cargo`）。Linux 没有验证过：删除确认框只有 macOS 的实现，其他系统上需要确认的删除一律拒绝。
-
-### 三步装好
-
 ```bash
-cargo install --git https://github.com/sanshuil/den   # 1. 装二进制到 ~/.cargo/bin/den
-den init                                              # 2. 自动配置本机用得上的全部
-den doctor                                            # 3. 检查，全部 ok 就装好了
+curl -fsSL https://raw.githubusercontent.com/sanshuil/den/master/install.sh | sh
 ```
 
-装完不用重启，新开的 agent session 就受保护了。已经在跑的 Claude Code session 也会生效：它的下一条 Bash 命令会自动带上 den 的环境。
+就这一条。它会下载 den、自动配置本机的 agent，最后打印一份检查结果，全是 `ok` 就装好了。新开的 agent session 立刻受保护，不用重启。
 
-本地源码装：在仓库目录里把第 1 步换成 `cargo install --path .`。
+- **升级**：再跑一遍同一条命令。
+- **卸载**：`den init --uninstall`，然后删掉 `den` 这个文件（`which den` 看位置）。
+- **出问题**：`den doctor` 看哪一项是 `!!`，`den init` 修复。
 
-### `den init` 自动做了什么
+macOS 直接下载编译好的通用二进制（Apple 芯片和 Intel 都能用），校验 sha256 后放到 `~/.local/bin`；其他系统需要先装 [Rust](https://rustup.rs)，脚本会用 cargo 现场编译。Linux 没有验证过：删除确认框只有 macOS 的实现，其他系统上需要确认的删除一律拒绝。
 
-`den init` 先看本机有什么，再决定装哪些部分。装之前会把要改的文件备份成 `.den-bak`（只备份一次，保留的是 den 改动之前的版本）。
+<details>
+<summary>安装脚本改了本机哪些地方</summary>
+
+脚本装好二进制后运行 `den init`。它先看本机有什么，再决定装哪些部分；要改的文件会先备份成 `.den-bak`。每一步都可以重复执行。
 
 | 部分 | 改了哪里 | 什么时候装 |
 |---|---|---|
-| config | `~/.config/den/config.toml`：已有就保留，只检查能不能解析 | 总是 |
-| shims | `~/.den/shims/{rm,rmdir,unlink,git,mktemp}`，都是指向 den 的软链，只在 den session 里生效 | 总是 |
-| `claude` | `~/.claude/settings.json` 加 SessionStart、PreToolUse(Bash)、SessionEnd 三个 hook，已有的 hook（rtk 等）不动 | 有 `~/.claude` 或 PATH 上有 `claude` |
-| `shell` | `~/.zshenv`、`~/.zprofile` 末尾各加一行，加载 `~/.den/shell-init.sh`；没有 hook 接口的 agent（如 Alma）靠它接入，见下面的"统一入口" | 有 zsh |
-| `skill` | 给 agent 看的 `SKILL.md`（编进了二进制）：magpie 已接管时更新 magpie Library 里那份，否则写到 `~/.agents/skills/den`；没装 magpie 时再写一份到 `~/.claude/skills/den` | 总是 |
+| config | `~/.config/den/config.toml`：已有就保留 | 总是 |
+| shims | `~/.den/shims/{rm,rmdir,unlink,git,mktemp}`，只在 den session 里生效 | 总是 |
+| `claude` | `~/.claude/settings.json` 加三个 hook，已有的 hook 不动 | 装了 Claude Code |
+| `shell` | `~/.zshenv`、`~/.zprofile` 末尾各加一行；没有 hook 接口的 agent（如 Alma）靠它接入 | 有 zsh |
+| `skill` | 给 agent 看的 `SKILL.md`：magpie 已接管时更新 magpie Library 里那份，否则写到 `~/.agents/skills/den`（没装 magpie 时再写一份到 `~/.claude/skills/den`） | 总是 |
 
-每一步都可以重复执行，所以重跑 `den init` 就是修复。
+</details>
 
-### 检查：`den doctor`
-
-逐项输出 `ok`、`--`（没装）或 `!!`（坏了或过期）。有 `!!` 时退出码为 1，重跑 `den init` 修好。检查的项目：
-
-- PATH 上的 `den` 是不是正在运行的这个；
-- shim 和 hook 是否指向它（换了安装位置后会对不上）；
-- shell 片段是否跟上了配置里的 `[agents]`；
-- skill 是否比二进制里的旧；
-- 当前 shell 在不在 den session 里。
-
-### 升级
+<details>
+<summary>其他装法和选项</summary>
 
 ```bash
-cargo install --git https://github.com/sanshuil/den --force
-den init      # 更新 shell 片段和 skill
-```
+# 安装脚本的选项
+curl -fsSL https://raw.githubusercontent.com/sanshuil/den/master/install.sh | DEN_INSTALL_DIR=~/bin sh   # 换安装目录
+curl -fsSL https://raw.githubusercontent.com/sanshuil/den/master/install.sh | DEN_NO_INIT=1 sh           # 只装二进制，不配置
+curl -fsSL https://raw.githubusercontent.com/sanshuil/den/master/install.sh | DEN_VERSION=v0.1.0 sh      # 指定版本
 
-### 只装一部分、改配置
+# 从源码装
+cargo install --git https://github.com/sanshuil/den && den init
 
-```bash
-den init claude shell          # 只装这几部分：claude、shell、skill 任选
+# 只配置一部分
+den init claude shell          # claude、shell、skill 任选
 den init claude --project      # hook 只装到当前项目的 .claude/settings.local.json
-den config                     # 打印配置文件路径
-den config --edit              # 用 $EDITOR 打开，保存时校验；[agents] 改了自动同步 shell 片段
+den config --edit              # 用 $EDITOR 改配置，保存时校验
 ```
 
-### 卸载
-
-```bash
-den init --uninstall           # 移除 hook、zsh 那两行、shell-init.sh、den 写的 skill
-den clean --ended              # 可选：清掉已结束的 session（含回收站）
-cargo uninstall den
-```
-
-magpie 已接管的那份 skill 由 magpie 管，需要在 magpie 的 Library 里删除。
+</details>
 
 ### Claude Code：hook
 
