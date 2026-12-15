@@ -1,0 +1,49 @@
+# Push a tag v* (scripts/release.sh does) and this builds the macOS universal
+# binary and publishes it as that tag's release. install.sh downloads it.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to rebuild and re-upload
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Tag matches Cargo.toml
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "v$ver" = "$TAG" ] || { echo "tag $TAG but Cargo.toml says $ver"; exit 1; }
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - name: Build
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$t"
+          done
+          mkdir dist
+          lipo -create -output dist/den \
+            target/aarch64-apple-darwin/release/den target/x86_64-apple-darwin/release/den
+          codesign --force -s - dist/den
+          tar -czf dist/den-macos-universal.tar.gz -C dist den
+          (cd dist && shasum -a 256 den-macos-universal.tar.gz > den-macos-universal.tar.gz.sha256)
+      - name: Publish
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --title "den ${TAG#v}" --generate-notes
+          gh release upload "$TAG" --clobber \
+            dist/den-macos-universal.tar.gz dist/den-macos-universal.tar.gz.sha256

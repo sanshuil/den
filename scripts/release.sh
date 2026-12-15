@@ -1,26 +1,20 @@
 #!/bin/sh
-# Build the macOS universal binary and publish it as a GitHub release:
-#   scripts/release.sh            # tag v<version from Cargo.toml>
-# install.sh downloads den-macos-universal.tar.gz from the latest release.
+# Release the version in Cargo.toml: tag v<version> and push it. The release
+# workflow (.github/workflows/release.yml) tests, builds the macOS universal
+# binary and publishes it; install.sh downloads the latest one.
+#   1. bump `version` in Cargo.toml, `cargo build`, commit
+#   2. scripts/release.sh
 set -eu
 cd "$(dirname "$0")/.."
 
 ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 tag=v$ver
 [ -z "$(git status --porcelain)" ] || { echo "working tree is not clean" >&2; exit 1; }
-
-out=target/release-dist
-mkdir -p "$out"
-for t in aarch64-apple-darwin x86_64-apple-darwin; do
-  rustup target add "$t" >/dev/null
-  cargo build --release --locked --target "$t"
-done
-lipo -create -output "$out/den" \
-  target/aarch64-apple-darwin/release/den target/x86_64-apple-darwin/release/den
-codesign --force -s - "$out/den"
-tar -czf "$out/den-macos-universal.tar.gz" -C "$out" den
-(cd "$out" && shasum -a 256 den-macos-universal.tar.gz >den-macos-universal.tar.gz.sha256)
-
+if git rev-parse -q --verify "refs/tags/$tag" >/dev/null || git ls-remote --exit-code --tags origin "$tag" >/dev/null 2>&1; then
+  echo "$tag exists already: bump version in Cargo.toml first" >&2
+  exit 1
+fi
 git push origin HEAD
-gh release create "$tag" "$out/den-macos-universal.tar.gz" "$out/den-macos-universal.tar.gz.sha256" \
-  --target "$(git rev-parse HEAD)" --title "den $ver" --generate-notes
+git tag "$tag"
+git push origin "$tag"
+echo "pushed $tag; watch the build: gh run watch"
