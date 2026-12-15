@@ -379,6 +379,29 @@ fn project_config_only_tightens() {
 }
 
 #[test]
+fn file_born_while_another_session_runs_is_not_ours() {
+    let e = Env::new();
+    // another live session on the same project (pid = this test process)
+    let other = e.home.join("sessions/00000000-000000-other-0000");
+    std::fs::create_dir_all(&other).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let meta = serde_json::json!({
+        "id": "00000000-000000-other-0000", "name": "other", "cmd": [], "cwd": e.proj.display().to_string(),
+        "pid": std::process::id(), "start": now - 5.0, "end": null, "exit_code": null,
+    });
+    std::fs::write(other.join("meta.json"), meta.to_string()).unwrap();
+    let o = e.run("touch n; rm n; echo b=$?", "no");
+    assert!(s(&o.stdout).contains("b=1"), "{}", s(&o.stdout));
+    assert!(e.proj.join("n").exists());
+    // once that session has ended, files born after it are ours again
+    let mut m = meta;
+    m["end"] = serde_json::json!(now - 1.0);
+    std::fs::write(other.join("meta.json"), m.to_string()).unwrap();
+    let o = e.run("touch n2; rm n2; echo b=$?", "no");
+    assert!(s(&o.stdout).contains("b=0"), "{}", s(&o.stdout));
+}
+
+#[test]
 fn bad_config_fails_closed() {
     let e = Env::new();
     let o = e.run("touch n; echo 'delete = 5' > .den.toml; rm n; echo code=$?", "yes");

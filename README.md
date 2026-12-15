@@ -265,8 +265,8 @@ protected = ["~", "/", "~/Desktop", "~/Documents", "~/Downloads", "~/project", "
 
 - shim 只拦得到通过 PATH 调用的删除命令。装了 hook 的 agent 会补上绝对路径和常见的脚本删除写法，但用正则识别总会有漏网的，比如把 base64 编码过的脚本交给解释器去跑。
 - den 防的是失手，不是存心绕过。装了 hook 时，改 `DEN_*` 变量的命令（`DEN_SESSION= rm …`、`env -u DEN_SESSION …`、`unset DEN_…`）会先问你；但单独一句 `export PATH=…` 把 shim 挪走不会被拦，没装 hook 的 agent 也没有这层检查。
-- `created` 靠文件的创建时间（birthtime）加快照清单判断。session 期间你自己手动新建的文件、同一项目里别的并发 session 新建的文件，也会被算成本 session 产生的（进回收站，可恢复）。
-- 快照只在 session 开始时做一次，救回来的是那一刻的内容；session 期间新建又被覆盖的文件不在里面。快照清单被 `max_files` 截断时，清单外的文件退回只按创建时间判断。
+- `created` 靠文件的创建时间（birthtime）加快照清单判断。session 期间你自己手动新建的文件也会被算成本 session 产生的（进回收站，可恢复）。同一项目里另有 den session 在跑时，那段时间新建的文件分不清是谁的，按“原本就有”处理，删除先问你。
+- 快照只在 session 开始时做一次，救回来的是那一刻的内容；复制时文件还在被写的，会重试，一直在变的不保存（`den show` 里会列出数量）；session 期间新建又被覆盖的文件不在里面。快照清单被 `max_files` 截断时，清单外的文件退回只按创建时间判断。
 - `git clean -i`（交互模式）在 session 里直接拒绝。
 - macOS 自带的 `mktemp` 不读 `TMPDIR`，所以 den 也接管了 `mktemp`，自动补上 `-p $TMPDIR`。
 

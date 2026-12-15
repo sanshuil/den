@@ -44,6 +44,8 @@ pub struct Ctx {
     home: PathBuf,
     tracked: OnceCell<HashSet<PathBuf>>,
     snapshot: OnceCell<HashSet<PathBuf>>,
+    /// other sessions on an overlapping project: (project, start, end)
+    others: OnceCell<Vec<(PathBuf, f64, f64)>>,
 }
 
 pub struct Scan {
@@ -109,6 +111,7 @@ impl Ctx {
             home: canon(&home_dir()),
             tracked: OnceCell::new(),
             snapshot: OnceCell::new(),
+            others: OnceCell::new(),
         })
     }
 
@@ -141,6 +144,33 @@ impl Ctx {
                 None => HashSet::new(),
             })
             .contains(p)
+    }
+
+    /// Another den session on the same project was alive when `p` was born,
+    /// so `p` may be that session's file (or one the user made for it), not
+    /// ours. Such files are treated as existing: deleting them asks.
+    fn contested(&self, p: &Path, born: f64) -> bool {
+        let others = self.others.get_or_init(|| {
+            let me = self.session.as_deref();
+            crate::session::all()
+                .into_iter()
+                .filter(|s| Some(s.meta.id.as_str()) != me)
+                .filter_map(|s| {
+                    let proj = canon(Path::new(&s.meta.cwd));
+                    if !(proj.starts_with(&self.project) || self.project.starts_with(&proj)) {
+                        return None;
+                    }
+                    // a session that died without an end counts until its last sign of life
+                    let end = match s.meta.end {
+                        Some(e) => e,
+                        None if s.meta.running() => f64::INFINITY,
+                        None => s.last_active(),
+                    };
+                    Some((proj, s.meta.start, end))
+                })
+                .collect()
+        });
+        others.iter().any(|(proj, start, end)| p.starts_with(proj) && *start <= born && born <= *end)
     }
 
     fn is_protected(&self, p: &Path) -> bool {
@@ -184,6 +214,7 @@ impl Ctx {
         }
         if let Some(bt) = birthtime(p)
             && bt >= self.start
+            && !self.contested(p, bt)
         {
             return Class::Created;
         }

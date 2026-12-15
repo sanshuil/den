@@ -269,10 +269,11 @@ pub fn show(q: &str) -> Result<()> {
         match &i.skipped {
             Some(why) => println!("\nsnapshot: none ({why})"),
             None => println!(
-                "\nsnapshot: {} file(s) with no git copy at session start, {} saved{}",
+                "\nsnapshot: {} file(s) with no git copy at session start, {} saved{}{}",
                 i.listed,
                 i.saved,
-                if i.partial { " (partial: limit reached)" } else { "" }
+                if i.partial { " (partial: limit reached)" } else { "" },
+                if i.unstable > 0 { format!(", {} kept changing while copied (not saved)", i.unstable) } else { String::new() }
             ),
         }
         let ch = crate::snapshot::changes(&s.dir, Path::new(&m.cwd));

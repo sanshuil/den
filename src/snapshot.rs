@@ -46,6 +46,9 @@ pub struct Info {
     pub copied_bytes: u64,
     /// stopped early: max_files or the time budget was hit
     pub partial: bool,
+    /// files that kept changing while they were copied: listed, not saved
+    #[serde(default)]
+    pub unstable: usize,
     /// why there is no snapshot at all
     #[serde(default)]
     pub skipped: Option<String>,
@@ -166,6 +169,32 @@ fn save_one(src: &Path, dst: &Path, md: &std::fs::Metadata, budget: u64) -> Opti
     std::fs::copy(src, dst).ok()
 }
 
+enum Saved {
+    Yes(u64),
+    No,
+    Unstable,
+}
+
+/// `save_one`, checked: if the file changed while it was copied (size or
+/// mtime differ afterwards) the copy may be torn, so drop it and try again.
+/// A file still changing after three tries is not saved. `md` ends up as the
+/// metadata the saved copy matches.
+fn save_stable(src: &Path, dst: &Path, md: &mut std::fs::Metadata, budget: u64) -> Saved {
+    for _ in 0..3 {
+        let Some(n) = save_one(src, dst, md, budget) else { return Saved::No };
+        match std::fs::symlink_metadata(src) {
+            Ok(after) if after.len() == md.len() && mtime_ns(&after) == mtime_ns(md) => return Saved::Yes(n),
+            Ok(after) => *md = after,
+            Err(_) => return Saved::Yes(n), // gone meanwhile: the copy is all that is left
+        }
+        let _ = std::fs::remove_file(dst);
+        if !md.is_file() && !md.file_type().is_symlink() {
+            return Saved::No;
+        }
+    }
+    Saved::Unstable
+}
+
 /// Take the snapshot for a new session. Never fails the session: whatever
 /// goes wrong ends up in info.json.
 pub fn take(session_dir: &Path, project: &Path, cfg: &Config) -> Info {
@@ -196,24 +225,28 @@ pub fn take(session_dir: &Path, project: &Path, cfg: &Config) -> Info {
             if src.starts_with(&skip) {
                 continue;
             }
-            let Ok(md) = std::fs::symlink_metadata(&src) else { continue };
+            let Ok(mut md) = std::fs::symlink_metadata(&src) else { continue };
             if !md.is_file() && !md.file_type().is_symlink() {
                 continue;
+            }
+            if t0.elapsed() > TIME_BUDGET {
+                info.partial = true;
+            } else {
+                match save_stable(&src, &d.join("files").join(&rel), &mut md, budget) {
+                    Saved::Yes(n) => {
+                        budget -= n;
+                        info.copied_bytes += n;
+                        info.saved += 1;
+                    }
+                    Saved::Unstable => info.unstable += 1,
+                    Saved::No => {}
+                }
             }
             // listed even when not copied: it still existed before the session
             index.extend_from_slice(format!("{}\t{}\t", md.len(), mtime_ns(&md)).as_bytes());
             index.extend_from_slice(rel.as_os_str().as_bytes());
             index.push(0);
             info.listed += 1;
-            if t0.elapsed() > TIME_BUDGET {
-                info.partial = true;
-                continue;
-            }
-            if let Some(n) = save_one(&src, &d.join("files").join(&rel), &md, budget) {
-                budget -= n;
-                info.copied_bytes += n;
-                info.saved += 1;
-            }
         }
         if let Err(e) = std::fs::write(d.join("index"), index) {
             info.skipped = Some(format!("cannot write index: {e}"));
@@ -271,4 +304,45 @@ pub fn copy_out(src: &Path, dst: &Path) -> std::io::Result<()> {
     save_one(src, dst, &md, u64::MAX)
         .map(|_| ())
         .ok_or_else(|| std::io::Error::other(format!("cannot copy to {}", dst.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_of_a_file_that_keeps_changing_is_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("busy"), d.path().join("copy"));
+        std::fs::write(&src, "0").unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (s2, p2) = (stop.clone(), src.clone());
+        let w = std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+                i += 1;
+                let _ = std::fs::write(&p2, i.to_string().repeat((i % 50 + 1) as usize));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let mut unstable = false;
+        for _ in 0..20 {
+            let mut md = std::fs::symlink_metadata(&src).unwrap();
+            if matches!(save_stable(&src, &dst, &mut md, u64::MAX), Saved::Unstable) {
+                unstable = true;
+                assert!(!dst.exists(), "a torn copy was kept");
+                break;
+            }
+            let _ = std::fs::remove_file(&dst);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        w.join().unwrap();
+        assert!(unstable);
+
+        // a quiet file is saved, and md matches it
+        std::fs::write(&src, "still").unwrap();
+        let mut md = std::fs::symlink_metadata(&src).unwrap();
+        assert!(matches!(save_stable(&src, &dst, &mut md, u64::MAX), Saved::Yes(_)));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"still");
+    }
 }
