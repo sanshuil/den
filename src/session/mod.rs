@@ -10,6 +10,7 @@
 
 pub mod claudetmp;
 pub mod gc;
+pub mod worktree;
 
 use crate::util::{now, sessions_dir};
 use anyhow::{Context, Result, bail};

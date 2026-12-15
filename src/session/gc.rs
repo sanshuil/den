@@ -1,6 +1,6 @@
 //! Removing sessions: by hand (`den clean`) or when idle (`den gc`).
 
-use super::{Session, claudetmp};
+use super::{Session, claudetmp, worktree};
 use crate::config;
 use crate::util::*;
 use anyhow::{Context, Result, bail};
@@ -78,8 +78,10 @@ pub fn gc(verbose: bool) -> Result<()> {
         .ok()
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|d| d.as_secs() < 3600);
-    if cfg.claude_tmp.clean && (verbose || !recent) {
+    if (cfg.claude_tmp.clean || cfg.worktree.clean) && (verbose || !recent) {
         let _ = std::fs::create_dir_all(den_home()).and_then(|_| std::fs::write(&stamp, ""));
+    }
+    if cfg.claude_tmp.clean && (verbose || !recent) {
         let (cn, cf, _) = claudetmp::gc(parse_duration(&cfg.claude_tmp.expire)?, false)?;
         if verbose {
             println!(
@@ -88,6 +90,20 @@ pub fn gc(verbose: bool) -> Result<()> {
                 cfg.claude_tmp.expire,
                 human_size(cf)
             );
+        }
+    }
+    // worktrees: one git call per repo, so the same hourly limit
+    if cfg.worktree.clean && (verbose || !recent) {
+        let o = worktree::Opts {
+            older: parse_duration(&cfg.worktree.expire)?,
+            any: false,
+            branches: false,
+            dry_run: false,
+            repo: None,
+        };
+        let (r, p) = worktree::clean(&o, false)?;
+        if verbose {
+            println!("gc: removed {r} agent worktree(s) idle > {}, pruned {p} missing", cfg.worktree.expire);
         }
     }
     Ok(())

@@ -140,6 +140,7 @@ den gc
 den check-delete <paths…>    # 只判断不删，输出 JSON
 den explain "<command>"      # 看 hook 会怎么处理一条命令
 den claude-tmp [--dry-run|--clean] [--older 12h]   # Claude Code 自己的 /tmp/claude-<uid>
+den worktree [--dry-run|--clean] [--older 2d] [--any] [--branches] [--repo P]   # agent 留下的 git worktree
 ```
 
 ## Claude Code 自己的临时目录
@@ -152,6 +153,18 @@ Claude Code 会往 `/tmp/claude-<uid>/<项目>/<session_id>/` 写后台任务输
 - 目录不存在，或者属主不是当前用户，就什么都不做
 
 关掉：`[claude_tmp] clean = false`
+
+## Agent 留下的 git worktree
+
+并行跑的 agent 常常各开一个 `git worktree add`（Claude Code 的 `.claude/worktrees/` 也是），用完不删，目录和分支越积越多。`den worktree` 列出 den session 跑过的仓库里所有附加 worktree，`--clean` 只删同时满足下面几条的：
+
+- **是 agent 建的**：建立时间落在这个仓库里某个 den session 的运行期间，或者路径在 `.claude/worktrees/`、`.codex/worktrees/`、`.cursor/worktrees/` 下。自己手建的不动，除非加 `--any`
+- **闲置够久**：git 活动（HEAD、index、reflog）和目录修改时间都早于 `worktree.expire`（默认 7 天）
+- **删了不丢东西**：没有未提交或未跟踪的改动；没有被忽略的*文件*（`.env` 之类，被忽略的目录如 `target/` 当构建产物不算）；HEAD 在某个分支、tag 或远端上；没有被 `git worktree lock`；没有还在运行的 den session 在里面
+
+删除用普通的 `git worktree remove`，从不加 `--force`。分支默认保留，`--branches` 时用 `git branch -d`，没合并的分支 git 会拒绝。目录已经不在的 worktree 记录会被 prune。`den gc` 也会按同样条件清理（和 Claude 临时目录共用每小时一次的频率限制）。
+
+关掉：`[worktree] clean = false`
 
 ## 命令解析（参考 dcg）
 

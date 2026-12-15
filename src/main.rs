@@ -7,7 +7,7 @@ mod util;
 
 use agent::{attach, hook, report, run, setup};
 use guard::{analyze, shim};
-use session::claudetmp;
+use session::{claudetmp, worktree};
 
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
@@ -134,6 +134,27 @@ enum Cmd {
         #[arg(long)]
         older: Option<String>,
     },
+    /// List (and clean) git worktrees agents left in the repos den sessions ran in
+    Worktree {
+        /// remove the safe ones: agent-made, idle > worktree.expire, nothing to lose
+        #[arg(long)]
+        clean: bool,
+        /// show what --clean would do
+        #[arg(long)]
+        dry_run: bool,
+        /// override the idle threshold, e.g. 2d
+        #[arg(long)]
+        older: Option<String>,
+        /// also worktrees no agent made
+        #[arg(long)]
+        any: bool,
+        /// also delete their branches (git branch -d: merged ones only)
+        #[arg(long)]
+        branches: bool,
+        /// only this repo (also one no den session ran in)
+        #[arg(long)]
+        repo: Option<String>,
+    },
     /// Show how the hook would treat a shell command (rewrite / findings)
     Explain {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -198,6 +219,9 @@ fn main() {
         Cmd::Env { name, id } => run::env(name, id).map(|_| 0),
         Cmd::End { id } => run::end(&id).map(|_| 0),
         Cmd::ClaudeTmp { clean, dry_run, older } => claudetmp::report(clean, older, dry_run).map(|_| 0),
+        Cmd::Worktree { clean, dry_run, older, any, branches, repo } => {
+            worktree::report(clean, older, any, branches, dry_run, repo).map(|_| 0)
+        }
         Cmd::Explain { command } => {
             let c = command.join(" ");
             let a = analyze::analyze(&c, true);

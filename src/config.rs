@@ -38,6 +38,7 @@ pub struct Config {
     pub delete: DeleteCfg,
     pub hook: HookCfg,
     pub claude_tmp: ClaudeTmpCfg,
+    pub worktree: WorktreeCfg,
     pub session: SessionCfg,
     pub snapshot: SnapshotCfg,
     /// agents recognised from a shell (`den init shell`); merged over the
@@ -121,6 +122,21 @@ pub struct ClaudeTmpCfg {
 impl Default for ClaudeTmpCfg {
     fn default() -> Self {
         ClaudeTmpCfg { clean: true, expire: "3d".into() }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorktreeCfg {
+    /// remove agent-made git worktrees that are safe to remove in `den gc`
+    pub clean: bool,
+    /// idle time (git activity, dir mtime) before such a worktree is removed
+    pub expire: String,
+}
+
+impl Default for WorktreeCfg {
+    fn default() -> Self {
+        WorktreeCfg { clean: true, expire: "7d".into() }
     }
 }
 
@@ -269,6 +285,15 @@ rewrite = true
 # sessions and loose files at the root are never touched.
 clean = true
 expire = "3d"
+
+[worktree]
+# git worktrees agents made (during a den session, or under .claude/worktrees
+# and the like) in the repos den sessions ran in. `den gc` removes those idle
+# longer than expire with a plain `git worktree remove`, and only when nothing
+# would be lost: no uncommitted/untracked changes, no ignored files, HEAD on a
+# branch/tag/remote, not locked, no running session inside. Branches stay.
+clean = true
+expire = "7d"
 "#;
 
 pub fn global_path() -> PathBuf {
@@ -346,6 +371,7 @@ pub fn load(project: Option<&Path>) -> Result<Config> {
     crate::util::parse_duration(&cfg.tmp.expire)?;
     crate::util::parse_duration(&cfg.delete.confirm_timeout)?;
     crate::util::parse_duration(&cfg.claude_tmp.expire)?;
+    crate::util::parse_duration(&cfg.worktree.expire)?;
     crate::util::parse_duration(&cfg.session.expire)?;
     crate::util::parse_size(&cfg.snapshot.copy_limit)?;
     if !["ask", "deny", "allow"].contains(&cfg.hook.opaque.as_str()) {

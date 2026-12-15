@@ -943,3 +943,63 @@ fn init_updates_the_skill_magpie_took_over() {
     assert!(std::fs::read_to_string(lib.join("SKILL.md")).unwrap().contains("name: den"));
     assert!(!e.root.join("userhome/.agents/skills/den").exists());
 }
+
+#[test]
+fn worktree_clean_removes_only_safe_agent_worktrees() {
+    let e = Env::new();
+    let wt = |n: &str| e.root.join(n);
+    // the user's own worktree, made before any den session
+    git(&e.proj, &["worktree", "add", "-q", "../mine", "-b", "mine"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    let o = e.run(
+        "set -e
+         echo .env >> .git/info/exclude; echo target/ >> .git/info/exclude
+         git worktree add -q ../wt1 -b a1
+         git worktree add -q ../wt2 -b a2; echo x > ../wt2/new.txt
+         git worktree add -q ../wt3 -b a3; echo s > ../wt3/.env; mkdir ../wt3/target; echo o > ../wt3/target/o
+         git worktree add -q ../gone -b a4",
+        "no",
+    );
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    std::fs::remove_dir_all(wt("gone")).unwrap();
+
+    let l = s(&e.den(&["worktree"]).stdout);
+    assert!(l.contains("1 uncommitted"), "{l}");
+    assert!(l.contains("ignored files (.env)"), "{l}");
+    assert!(l.contains("missing"), "{l}");
+
+    // fresh: nothing removed under the default 7d, but the missing one is pruned
+    let o = e.den(&["worktree", "--clean"]);
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    assert!(wt("wt1").exists());
+    let list = |e: &Env| {
+        let o = Command::new("git").args(["worktree", "list"]).current_dir(&e.proj).output().unwrap();
+        s(&o.stdout)
+    };
+    assert!(!list(&e).contains("/gone"), "{}", list(&e));
+
+    let o = e.den(&["worktree", "--clean", "--older", "0s"]);
+    let out = s(&o.stdout);
+    assert!(!wt("wt1").exists(), "{out}");
+    assert!(wt("wt2/new.txt").exists() && wt("wt3/.env").exists() && wt("mine").exists(), "{out}");
+    assert!(out.contains("not made by an agent"), "{out}");
+    // branch kept without --branches
+    git(&e.proj, &["rev-parse", "--verify", "-q", "a1"]);
+
+    let o = e.den(&["worktree", "--clean", "--older", "0s", "--any", "--branches"]);
+    let out = s(&o.stdout);
+    assert!(!wt("mine").exists(), "{out}");
+    assert!(out.contains("branch mine deleted"), "{out}");
+    assert!(wt("wt2/new.txt").exists() && wt("wt3/.env").exists(), "{out}");
+}
+
+#[test]
+fn gc_cleans_agent_worktrees() {
+    let e = Env::new();
+    std::fs::write(e.root.join("global.toml"), "[worktree]\nexpire = \"0s\"\n").unwrap();
+    let o = e.run("git worktree add -q ../wt1 -b a1", "no");
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    let o = e.den(&["gc"]);
+    assert!(s(&o.stdout).contains("removed 1 agent worktree"), "{}{}", s(&o.stdout), s(&o.stderr));
+    assert!(!e.root.join("wt1").exists());
+}
