@@ -82,13 +82,13 @@ pub fn gc(verbose: bool) -> Result<()> {
         let _ = std::fs::create_dir_all(den_home()).and_then(|_| std::fs::write(&stamp, ""));
     }
     if cfg.claude_tmp.clean && (verbose || !recent) {
-        let (cn, cf, _) = claudetmp::gc(parse_duration(&cfg.claude_tmp.expire)?, false)?;
+        let w = claudetmp::gc(parse_duration(&cfg.claude_tmp.expire)?, false)?;
         if verbose {
             println!(
-                "gc: removed {cn} idle Claude tmp dir(s) in {} (idle > {}), freed {}",
+                "gc: Claude tmp {} (idle > {}): removed {}",
                 claudetmp::root().display(),
                 cfg.claude_tmp.expire,
-                human_size(cf)
+                w.summary()
             );
         }
     }

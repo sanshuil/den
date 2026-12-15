@@ -149,7 +149,9 @@ Claude Code 会往 `/tmp/claude-<uid>/<项目>/<session_id>/` 写后台任务输
 
 - 在 `den show` 和 SessionEnd 的总结里，列出这个 session 对应的 Claude 临时目录和占用大小
 - 在 `den gc` 里删掉闲置超过 `claude_tmp.expire`（默认 3 天）的 session 子目录。是否闲置看里面最新文件的修改时间；还在运行的 session 永远不删
-- 根目录下散落的文件，以及 Claude 自己的内部文件（`bash-edit-diff/`、`cache-break-state-*`、`fswatch-probe-*`），只在报告里列出来，不删
+- 根目录下每个 Claude session 一份的 `cache-break-state-<session_id>.json`：session 没在运行、文件也闲置超过同一期限的，一起删掉
+- 已经空了、并且闲置超过期限的项目目录（`-Users-…/`）一起删掉
+- 根目录下其他散落的文件（agent 随手写的 `*.md` 等），以及 Claude 的其他内部文件（`bash-edit-diff/`、`bundled-skills/`、`fswatch-probe-*`），只在报告里列出来，不删
 - 目录不存在，或者属主不是当前用户，就什么都不做
 
 关掉：`[claude_tmp] clean = false`

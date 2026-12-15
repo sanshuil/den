@@ -830,20 +830,34 @@ fn claude_tmp_report_and_gc() {
     }
     std::fs::write(ct.join("mr-desc.md"), "loose").unwrap();
     std::fs::create_dir_all(ct.join("bash-edit-diff")).unwrap();
-    // age the old one: 5 days
+    // Claude's per-session state at the root: old, fresh, and an old non-uuid one
+    let st_old = ct.join("cache-break-state-11111111-2222-3333-4444-555555555555.json");
+    let st_fresh = ct.join("cache-break-state-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.json");
+    let st_odd = ct.join("cache-break-state-notes.json");
+    for p in [&st_old, &st_fresh, &st_odd] {
+        std::fs::write(p, "{}").unwrap();
+    }
+    // project dirs: empty and old, empty and fresh
+    let (empty_old, empty_fresh) = (ct.join("-Users-x-gone"), ct.join("-Users-x-new"));
+    std::fs::create_dir_all(&empty_old).unwrap();
+    std::fs::create_dir_all(&empty_fresh).unwrap();
+    // age the old ones: 5 days
     let t = std::time::SystemTime::now() - Duration::from_secs(5 * 86400);
-    for p in [old.join("tasks/x.output"), old.join("tasks"), old.clone()] {
+    for p in [old.join("tasks/x.output"), old.join("tasks"), old.clone(), st_old.clone(), st_odd.clone(), empty_old.clone()] {
         std::fs::File::options().read(true).open(&p).ok();
         let f = std::fs::File::open(&p).unwrap();
         f.set_modified(t).ok();
     }
     let r = s(&e.den(&["claude-tmp", "--dry-run"]).stdout);
-    assert!(r.contains("session dirs: 2") && r.contains("would remove 1"), "{r}");
+    assert!(r.contains("session dirs: 2"), "{r}");
+    assert!(r.contains("would remove 1 idle session dir(s), 1 cache-break-state file(s), 1 empty project dir(s)"), "{r}");
     assert!(r.contains("mr-desc.md"), "{r}");
-    assert!(old.exists());
+    assert!(old.exists() && st_old.exists() && empty_old.exists());
     let o = e.den(&["gc"]);
-    assert!(s(&o.stdout).contains("1 idle Claude tmp"), "{}", s(&o.stdout));
+    assert!(s(&o.stdout).contains("removed 1 idle session dir(s), 1 cache-break-state"), "{}", s(&o.stdout));
     assert!(!old.exists() && fresh.exists());
+    assert!(!st_old.exists() && st_fresh.exists() && st_odd.exists());
+    assert!(!empty_old.exists() && empty_fresh.exists());
     assert!(ct.join("mr-desc.md").exists() && ct.join("bash-edit-diff").exists());
     // disabled via config
     std::fs::write(e.root.join("global.toml"), "[claude_tmp]\nclean = false\n").unwrap();

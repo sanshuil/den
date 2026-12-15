@@ -3,9 +3,11 @@
 //!
 //! den attributes those dirs to sessions (by Claude's session_id), shows them
 //! in `den show`, and `den gc` removes per-session dirs that have been idle
-//! longer than claude_tmp.expire. Loose files at the root and Claude's
-//! internal files (cache-break-state-*, fswatch-probe-*, bash-edit-diff/) are
-//! only reported, never deleted.
+//! longer than claude_tmp.expire, along with the root's
+//! cache-break-state-<sid>.json of sessions that are not running and project
+//! dirs left empty, both idle that long too. Other loose files at the root and
+//! Claude's other internals (fswatch-probe-*, bash-edit-diff/, bundled-skills/)
+//! are only reported, never deleted.
 
 use crate::util::{dir_size, human_dur, human_size, now, parse_duration};
 use anyhow::{Result, bail};
@@ -136,12 +138,38 @@ fn live_sids() -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// Remove idle per-session dirs. Returns (count, bytes).
-pub fn gc(expire: f64, dry: bool) -> Result<(usize, u64, Vec<SessDir>)> {
+fn mtime(m: &std::fs::Metadata) -> f64 {
+    m.mtime() as f64 + m.mtime_nsec() as f64 / 1e9
+}
+
+#[derive(Default)]
+pub struct Swept {
+    /// per-session dirs
+    pub dirs: usize,
+    /// cache-break-state-<sid>.json files
+    pub states: usize,
+    /// empty project dirs
+    pub empty: usize,
+    pub bytes: u64,
+}
+
+impl Swept {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} idle session dir(s), {} cache-break-state file(s), {} empty project dir(s), {}",
+            self.dirs,
+            self.states,
+            self.empty,
+            human_size(self.bytes)
+        )
+    }
+}
+
+/// Remove idle per-session dirs, stale cache-break-state files of sessions
+/// not running, and project dirs that are empty and idle.
+pub fn gc(expire: f64, dry: bool) -> Result<Swept> {
     let live = live_sids();
-    let mut n = 0;
-    let mut freed = 0;
-    let mut removed = vec![];
+    let mut out = Swept::default();
     for d in session_dirs() {
         if live.contains(&d.sid) || now() - d.last <= expire {
             continue;
@@ -158,11 +186,35 @@ pub fn gc(expire: f64, dry: bool) -> Result<(usize, u64, Vec<SessDir>)> {
                 let _ = std::fs::remove_dir(slug); // only if now empty
             }
         }
-        n += 1;
-        freed += d.bytes;
-        removed.push(d);
+        out.dirs += 1;
+        out.bytes += d.bytes;
     }
-    Ok((n, freed, removed))
+    let Some(r) = safe_root() else { return Ok(out) };
+    for e in std::fs::read_dir(&r).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        // symlink_metadata: never follow a link out of the root
+        let Ok(md) = std::fs::symlink_metadata(e.path()) else { continue };
+        if now() - mtime(&md) <= expire {
+            continue;
+        }
+        if md.is_file()
+            && let Some(sid) = name.strip_prefix("cache-break-state-").and_then(|n| n.strip_suffix(".json"))
+            && is_uuid(sid)
+            && !live.contains(sid)
+        {
+            if !dry {
+                std::fs::remove_file(e.path())?;
+            }
+            out.states += 1;
+            out.bytes += md.len();
+        } else if md.is_dir() && name.starts_with('-') && std::fs::read_dir(e.path()).is_ok_and(|mut d| d.next().is_none()) {
+            // remove_dir fails if something appeared meanwhile: fine
+            if dry || std::fs::remove_dir(e.path()).is_ok() {
+                out.empty += 1;
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn report(clean: bool, older: Option<String>, dry: bool) -> Result<()> {
@@ -202,7 +254,7 @@ pub fn report(clean: bool, older: Option<String>, dry: bool) -> Result<()> {
     }
     let l = loose();
     if !l.is_empty() {
-        println!("  other items at root (not touched by den): {}", l.len());
+        println!("  other items at root: {} (den only removes idle cache-break-state-* of ended sessions)", l.len());
         for (p, b, t) in l.iter().take(12) {
             println!(
                 "    {:>7}  {:>5} ago  {}",
@@ -213,12 +265,8 @@ pub fn report(clean: bool, older: Option<String>, dry: bool) -> Result<()> {
         }
     }
     if clean || dry {
-        let (n, freed, _) = gc(expire, dry)?;
-        println!(
-            "{} {n} idle session dir(s), {}",
-            if dry { "would remove" } else { "removed" },
-            human_size(freed)
-        );
+        let w = gc(expire, dry)?;
+        println!("{} {}", if dry { "would remove" } else { "removed" }, w.summary());
     } else if !stale.is_empty() {
         println!("clean them: den claude-tmp --clean   (preview: --dry-run)");
     }
