@@ -175,6 +175,12 @@ enum Saved {
     Unstable,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// tests: runs between the copy and the re-stat, to change the source
+    static AFTER_COPY: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
 /// `save_one`, checked: if the file changed while it was copied (size or
 /// mtime differ afterwards) the copy may be torn, so drop it and try again.
 /// A file still changing after three tries is not saved. `md` ends up as the
@@ -182,6 +188,10 @@ enum Saved {
 fn save_stable(src: &Path, dst: &Path, md: &mut std::fs::Metadata, budget: u64) -> Saved {
     for _ in 0..3 {
         let Some(n) = save_one(src, dst, md, budget) else { return Saved::No };
+        #[cfg(test)]
+        if let Some(f) = AFTER_COPY.with(|c| c.get()) {
+            f(src);
+        }
         match std::fs::symlink_metadata(src) {
             Ok(after) if after.len() == md.len() && mtime_ns(&after) == mtime_ns(md) => return Saved::Yes(n),
             Ok(after) => *md = after,
@@ -315,29 +325,17 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (src, dst) = (d.path().join("busy"), d.path().join("copy"));
         std::fs::write(&src, "0").unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (s2, p2) = (stop.clone(), src.clone());
-        let w = std::thread::spawn(move || {
-            let mut i = 0u64;
-            while !s2.load(std::sync::atomic::Ordering::Relaxed) {
-                i += 1;
-                let _ = std::fs::write(&p2, i.to_string().repeat((i % 50 + 1) as usize));
-            }
+        // the file changes during every copy (size changes, so no mtime granularity issue)
+        AFTER_COPY.with(|c| {
+            c.set(Some(|p: &Path| {
+                let n = std::fs::metadata(p).map_or(0, |m| m.len()) as usize;
+                std::fs::write(p, "x".repeat(n + 1)).unwrap();
+            }))
         });
-        std::thread::sleep(Duration::from_millis(20));
-        let mut unstable = false;
-        for _ in 0..20 {
-            let mut md = std::fs::symlink_metadata(&src).unwrap();
-            if matches!(save_stable(&src, &dst, &mut md, u64::MAX), Saved::Unstable) {
-                unstable = true;
-                assert!(!dst.exists(), "a torn copy was kept");
-                break;
-            }
-            let _ = std::fs::remove_file(&dst);
-        }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        w.join().unwrap();
-        assert!(unstable);
+        let mut md = std::fs::symlink_metadata(&src).unwrap();
+        assert!(matches!(save_stable(&src, &dst, &mut md, u64::MAX), Saved::Unstable));
+        assert!(!dst.exists(), "a torn copy was kept");
+        AFTER_COPY.with(|c| c.set(None));
 
         // a quiet file is saved, and md matches it
         std::fs::write(&src, "still").unwrap();
