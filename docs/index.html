@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>den：给 AI agent 的 session 临时目录和删除守卫</title>
+<meta name="description" content="den 给 Claude Code、Alma 等 AI agent 的每个 session 一个独立的临时目录，并在它删除文件前先判断：放行、进回收站、弹窗确认或拒绝。">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M4 27V15a12 12 0 0 1 24 0v12h-9v-8a3 3 0 0 0-6 0v8z' fill='%23c2410c'/></svg>">
+<style>
+:root {
+  --bg: #faf8f5; --panel: #ffffff; --ink: #1f1b16; --muted: #6b6258; --line: #e7e1d8;
+  --accent: #c2410c; --accent-ink: #ffffff; --code-bg: #1c1917; --code-ink: #e7e5e4; --code-dim: #a8a29e;
+  --ok: #15803d; --trash: #b45309; --ask: #1d4ed8; --deny: #b91c1c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14110f; --panel: #1c1917; --ink: #f0ebe4; --muted: #a8a096; --line: #2e2924;
+    --accent: #fb923c; --accent-ink: #1c1917; --code-bg: #0c0a09; --code-ink: #e7e5e4; --code-dim: #8a827a;
+    --ok: #4ade80; --trash: #fbbf24; --ask: #60a5fa; --deny: #f87171;
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 16px/1.7 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+code, pre, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.wrap { max-width: 920px; margin: 0 auto; padding: 0 24px; }
+
+header.top { display: flex; align-items: center; justify-content: space-between; padding: 20px 0; }
+.logo { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 20px; color: var(--ink); }
+.logo svg { width: 26px; height: 26px; }
+nav a { margin-left: 22px; color: var(--muted); font-size: 15px; }
+nav a:hover { color: var(--ink); text-decoration: none; }
+
+.hero { padding: 56px 0 40px; }
+.hero h1 { font-size: clamp(32px, 6vw, 50px); line-height: 1.2; margin: 0 0 18px; letter-spacing: -0.01em; }
+.hero h1 em { font-style: normal; color: var(--accent); }
+.hero p.lead { font-size: 19px; color: var(--muted); max-width: 660px; margin: 0 0 32px; }
+
+.install { background: var(--code-bg); color: var(--code-ink); border-radius: 12px; padding: 16px 16px 16px 20px;
+  display: flex; align-items: center; gap: 14px; }
+.install code { flex: 1; overflow-x: auto; white-space: nowrap; font-size: 14.5px; scrollbar-width: none; }
+.install code::-webkit-scrollbar { display: none; }
+.install code .p { color: var(--code-dim); user-select: none; }
+.install button { flex: none; border: 0; border-radius: 8px; padding: 8px 16px; font: inherit; font-size: 14px; font-weight: 600;
+  background: var(--accent); color: var(--accent-ink); cursor: pointer; min-width: 68px; }
+.install button:hover { filter: brightness(1.08); }
+.hero .note { color: var(--muted); font-size: 14.5px; margin-top: 12px; }
+
+section { padding: 44px 0; border-top: 1px solid var(--line); }
+section h2 { font-size: 26px; margin: 0 0 8px; }
+section p.sub { color: var(--muted); margin: 0 0 26px; max-width: 680px; }
+
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 22px; }
+.card h3 { margin: 0 0 8px; font-size: 17px; }
+.card p { margin: 0; color: var(--muted); font-size: 15px; }
+.card .num { color: var(--accent); font-weight: 700; font-size: 14px; letter-spacing: 0.04em; }
+
+table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; font-size: 15px; }
+th, td { text-align: left; padding: 13px 16px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: 13px; color: var(--muted); font-weight: 600; }
+tr:last-child td { border-bottom: 0; }
+.tag { display: inline-block; font-weight: 600; white-space: nowrap; }
+.tag::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; background: currentColor; }
+.t-ok { color: var(--ok); } .t-trash { color: var(--trash); } .t-ask { color: var(--ask); } .t-deny { color: var(--deny); }
+.scroll { overflow-x: auto; }
+
+ul.plain { margin: 20px 0 0; padding-left: 20px; color: var(--muted); font-size: 15px; }
+ul.plain li { margin: 4px 0; }
+
+pre { background: var(--code-bg); color: var(--code-ink); border-radius: 12px; padding: 18px 20px; overflow-x: auto; font-size: 13.5px; line-height: 1.65; margin: 0; }
+pre .c { color: var(--code-dim); }
+pre .g { color: #4ade80; }
+p code, li code, td code { background: color-mix(in srgb, var(--ink) 8%, transparent); padding: 1px 6px; border-radius: 5px; font-size: 0.9em; }
+
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; align-items: start; }
+.cols h3 { font-size: 16px; margin: 0 0 10px; }
+
+footer { border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="top">
+  <a class="logo" href="#" aria-label="den">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 27V15a12 12 0 0 1 24 0v12h-9v-8a3 3 0 0 0-6 0v8z" fill="currentColor" style="color:var(--accent)"/></svg>
+    den
+  </a>
+  <nav>
+    <a href="#delete">删除守卫</a>
+    <a href="#agents">支持的 agent</a>
+    <a href="#commands">命令</a>
+    <a href="https://github.com/sanshuil/den">GitHub</a>
+  </nav>
+</header>
+
+<div class="hero">
+  <h1>让 AI agent 放手干活，<br><em>删错了也救得回来</em></h1>
+  <p class="lead">den 给每个 agent session 一个自己的临时目录，并在它删除文件之前先看一眼删的是什么：放行、进回收站、弹窗问你，或者直接拒绝。一个 Rust 单文件，agent 本身不用改。</p>
+  <div class="install">
+    <code id="cmd"><span class="p">$ </span>curl -fsSL https://raw.githubusercontent.com/sanshuil/den/master/install.sh | sh</code>
+    <button id="copy" type="button">复制</button>
+  </div>
+  <p class="note">一条命令：下载、自动配置本机的 agent、打印检查结果。macOS 不需要 Rust；升级就是再跑一遍。</p>
+</div>
+
+<section>
+  <h2>解决三件事</h2>
+  <p class="sub">agent 跑得越自主，这三件事越容易出问题。</p>
+  <div class="cards">
+    <div class="card">
+      <div class="num">01</div>
+      <h3>临时文件不再乱放</h3>
+      <p>每个 session 一个独立文件夹，<code>TMPDIR</code> 指过去。结束时报告这次在项目里新建了哪些文件，闲置几天后自动回收。</p>
+    </div>
+    <div class="card">
+      <div class="num">02</div>
+      <h3>删除先过一道判断</h3>
+      <p><code>rm</code>、<code>rmdir</code>、<code>unlink</code>、<code>git clean</code> 都会先分类。session 之前就存在的文件，要你点了确认才动。</p>
+    </div>
+    <div class="card">
+      <div class="num">03</div>
+      <h3>覆盖也能找回</h3>
+      <p>session 开始时，给 git 救不回来的文件留一份快照：未提交的改动、未跟踪的文件、<code>.env</code>。被 <code>mv</code> 或 <code>sed -i</code> 改坏了也能恢复。</p>
+    </div>
+  </div>
+</section>
+
+<section id="delete">
+  <h2>删除怎么判定</h2>
+  <p class="sub">判断依据是"这个文件是谁的"，不是命令长什么样。</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>删的是什么</th><th>结果</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>本 session 临时目录里的文件</td><td><span class="tag t-ok">直接删</span></td><td>agent 自己的草稿，不打扰你</td></tr>
+      <tr><td>本 session 新建的文件</td><td><span class="tag t-trash">进回收站</span></td><td><code>den restore</code> 可以拿回来</td></tr>
+      <tr><td>session 开始前就有的文件</td><td><span class="tag t-ask">弹窗确认</span></td><td>macOS 系统对话框，默认按钮是 Block，超时也算 Block；允许后也是进回收站</td></tr>
+      <tr><td>项目外、早就存在的文件</td><td><span class="tag t-deny">拒绝</span></td><td>agent 会收到提示：让用户自己删</td></tr>
+      <tr><td><code>/</code>、<code>~</code>、项目根目录、任何 <code>.git</code></td><td><span class="tag t-deny">永远拒绝</span></td><td>保护路径列表可以在配置里加</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <ul class="plain">
+    <li>删目录时按里面最严格的那个文件算；一条命令影响的文件太多会自动升一级。</li>
+    <li><code>find -delete</code>、<code>git reset --hard</code>、<code>sudo rm</code>、<code>python os.remove</code> 这类绕过 <code>rm</code> 的写法，会在命令执行前被识别出来并要求确认。</li>
+    <li>den 自己出错时一律按拒绝处理，不会退回去执行真的 <code>rm</code>。不在 session 里时完全透明。</li>
+  </ul>
+</section>
+
+<section id="agents">
+  <h2>支持的 agent</h2>
+  <p class="sub">安装脚本会检测本机有什么，自动接入。同一个 agent 会话无论从哪个入口进来，都落到同一个 den session。</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>agent</th><th>怎么接入</th><th>需要你做什么</th></tr></thead>
+    <tbody>
+      <tr><td>Claude Code</td><td>它自己的 hook（SessionStart、PreToolUse、SessionEnd）</td><td>不用做，照常用 <code>claude</code></td></tr>
+      <tr><td>Alma</td><td>它启动的 zsh，靠环境变量识别</td><td>不用做</td></tr>
+      <tr><td>shell 里带会话 id 变量的其他 agent</td><td>同上</td><td>在配置里加两行 <code>[agents.名字]</code></td></tr>
+      <tr><td>其余（Codex、aider 等）</td><td>由 den 启动</td><td><code>den run -- codex</code></td></tr>
+    </tbody>
+  </table>
+  </div>
+  <ul class="plain">
+    <li>目前面向 macOS + zsh。Linux 没有验证过，确认弹窗只有 macOS 的实现。</li>
+    <li>可以和 rtk 的 hook 共存；装了 magpie 时，给 agent 看的说明会经它的 Library 分发。</li>
+  </ul>
+</section>
+
+<section id="commands">
+  <h2>装好之后</h2>
+  <p class="sub">平时不用管它。需要看一眼或者找回文件时，用这几条。</p>
+  <div class="cols">
+    <div>
+      <h3>日常命令</h3>
+<pre><span class="c"># 所有 session：状态、tmp 大小、新建、回收、拦截</span>
+den ls
+<span class="c"># 某个 session 的详情</span>
+den show last
+<span class="c"># 从回收站恢复</span>
+den restore path/to/file
+<span class="c"># 恢复成 session 开始时的样子</span>
+den restore --snapshot path/to/file
+<span class="c"># 看一条命令会被怎么处理</span>
+den explain "git reset --hard"</pre>
+    </div>
+    <div>
+      <h3>检查安装：<span class="mono">den doctor</span></h3>
+<pre><span class="g">ok </span> binary  ~/.local/bin/den
+<span class="g">ok </span> config  ~/.config/den/config.toml
+<span class="g">ok </span> shims   ~/.den/shims (rm rmdir unlink git mktemp)
+<span class="g">ok </span> claude  SessionStart, PreToolUse(Bash), SessionEnd in ~/.claude/settings.json
+<span class="g">ok </span> shell   zsh, agents: alma, claude
+<span class="g">ok </span> skill   ~/.agents/skills/den, ~/.claude/skills/den</pre>
+      <ul class="plain">
+        <li>有 <code>!!</code> 的项重跑 <code>den init</code> 修复。</li>
+        <li>卸载：<code>den init --uninstall</code>。</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<footer>
+  den · <a href="https://github.com/sanshuil/den">源码和完整文档</a> · <a href="https://github.com/sanshuil/den/releases">版本发布</a>
+</footer>
+
+</div>
+<script>
+document.getElementById('copy').addEventListener('click', function () {
+  var btn = this;
+  var text = 'curl -fsSL https://raw.githubusercontent.com/sanshuil/den/master/install.sh | sh';
+  navigator.clipboard.writeText(text).then(function () {
+    btn.textContent = '已复制';
+    setTimeout(function () { btn.textContent = '复制'; }, 1600);
+  });
+});
+</script>
+</body>
+</html>

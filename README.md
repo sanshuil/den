@@ -1,6 +1,6 @@
 # den
 
-给 AI agent（Claude Code、Codex、Kiro、aider……）用的 **session 临时目录 + 删除守卫**。
+给 AI agent（Claude Code、Codex、Kiro、aider……）用的 **session 临时目录 + 删除守卫**。介绍页：<https://sanshuil.github.io/den/>
 
 和 rtk 的路子一样：一个 Rust 单文件二进制，装进 agent 自己的 hook 或它启动的 shell，agent 本身一行都不用改。
 
