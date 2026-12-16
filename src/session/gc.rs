@@ -1,6 +1,6 @@
 //! Removing sessions: by hand (`den clean`) or when idle (`den gc`).
 
-use super::{Session, claudetmp, worktree};
+use super::{Session, branch, claudetmp, worktree};
 use crate::config;
 use crate::util::*;
 use anyhow::{Context, Result, bail};
@@ -78,7 +78,7 @@ pub fn gc(verbose: bool) -> Result<()> {
         .ok()
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|d| d.as_secs() < 3600);
-    if (cfg.claude_tmp.clean || cfg.worktree.clean) && (verbose || !recent) {
+    if (cfg.claude_tmp.clean || cfg.worktree.clean || cfg.branch.clean) && (verbose || !recent) {
         let _ = std::fs::create_dir_all(den_home()).and_then(|_| std::fs::write(&stamp, ""));
     }
     if cfg.claude_tmp.clean && (verbose || !recent) {
@@ -104,6 +104,13 @@ pub fn gc(verbose: bool) -> Result<()> {
         let (r, p) = worktree::clean(&o, false)?;
         if verbose {
             println!("gc: removed {r} agent worktree(s) idle > {}, pruned {p} missing", cfg.worktree.expire);
+        }
+    }
+    // branches: only when switched on (names mean something to people)
+    if cfg.branch.clean && (verbose || !recent) {
+        let n = branch::clean(parse_duration(&cfg.branch.expire)?, None, false, false)?;
+        if verbose {
+            println!("gc: deleted {n} agent branch(es) idle > {} (den branch --restore <name>)", cfg.branch.expire);
         }
     }
     Ok(())

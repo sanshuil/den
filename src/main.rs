@@ -7,7 +7,7 @@ mod util;
 
 use agent::{attach, hook, report, run, setup};
 use guard::{analyze, shim};
-use session::{claudetmp, worktree};
+use session::{branch, claudetmp, worktree};
 
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
@@ -155,6 +155,24 @@ enum Cmd {
         #[arg(long)]
         repo: Option<String>,
     },
+    /// List (and clean) local git branches agents left in the repos den sessions ran in
+    Branch {
+        /// delete the safe ones: agent-made, idle > branch.expire, all commits on a remote or the default branch
+        #[arg(long)]
+        clean: bool,
+        /// show what --clean would do
+        #[arg(long)]
+        dry_run: bool,
+        /// override the idle threshold, e.g. 3d
+        #[arg(long)]
+        older: Option<String>,
+        /// only this repo (also one no den session ran in)
+        #[arg(long)]
+        repo: Option<String>,
+        /// bring back a branch den deleted (in the current repo or --repo)
+        #[arg(long, value_name = "NAME")]
+        restore: Option<String>,
+    },
     /// Show how the hook would treat a shell command (rewrite / findings)
     Explain {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -221,6 +239,9 @@ fn main() {
         Cmd::ClaudeTmp { clean, dry_run, older } => claudetmp::report(clean, older, dry_run).map(|_| 0),
         Cmd::Worktree { clean, dry_run, older, any, branches, repo } => {
             worktree::report(clean, older, any, branches, dry_run, repo).map(|_| 0)
+        }
+        Cmd::Branch { clean, dry_run, older, repo, restore } => {
+            branch::report(clean, dry_run, older, repo, restore).map(|_| 0)
         }
         Cmd::Explain { command } => {
             let c = command.join(" ");

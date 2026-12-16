@@ -126,7 +126,7 @@ footer { border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--m
     <div class="card">
       <div class="num">01</div>
       <h3>临时文件不再乱放</h3>
-      <p>每个 session 一个独立文件夹，<code>TMPDIR</code> 指过去。结束时报告这次在项目里新建了哪些文件，闲置几天后自动回收。agent 用完不删的 git worktree，确认删了不丢东西后也一并清掉。</p>
+      <p>每个 session 一个独立文件夹，<code>TMPDIR</code> 指过去。结束时报告这次在项目里新建了哪些文件，闲置几天后自动回收。agent 用完不删的 git worktree 和分支，确认删了不丢东西后也能一并清掉。</p>
     </div>
     <div class="card">
       <div class="num">02</div>
@@ -199,6 +199,8 @@ den restore path/to/file
 den restore --snapshot path/to/file
 <span class="c"># agent 留下的 git worktree，--clean 清掉安全的</span>
 den worktree
+<span class="c"># agent 留下的本地分支，删了不丢提交的才清</span>
+den branch
 <span class="c"># 看一条命令会被怎么处理</span>
 den explain "git reset --hard"</pre>
     </div>

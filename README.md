@@ -141,6 +141,7 @@ den check-delete <paths…>    # 只判断不删，输出 JSON
 den explain "<command>"      # 看 hook 会怎么处理一条命令
 den claude-tmp [--dry-run|--clean] [--older 12h]   # Claude Code 自己的 /tmp/claude-<uid>
 den worktree [--dry-run|--clean] [--older 2d] [--any] [--branches] [--repo P]   # agent 留下的 git worktree
+den branch [--dry-run|--clean] [--older 3d] [--repo P] [--restore NAME]   # agent 留下的本地分支
 ```
 
 ## Claude Code 自己的临时目录
@@ -167,6 +168,18 @@ Claude Code 会往 `/tmp/claude-<uid>/<项目>/<session_id>/` 写后台任务输
 删除用普通的 `git worktree remove`，从不加 `--force`。分支默认保留，`--branches` 时用 `git branch -d`，没合并的分支 git 会拒绝。目录已经不在的 worktree 记录会被 prune。`den gc` 也会按同样条件清理（和 Claude 临时目录共用每小时一次的频率限制）。
 
 关掉：`[worktree] clean = false`
+
+## Agent 留下的本地分支
+
+agent 喜欢一个任务开一个分支，改代码前再建个 `backup/…` 备份，用完很少删。`den branch` 列出 den session 跑过的仓库里的本地分支，`--clean` 只删同时满足下面几条的：
+
+- **是 agent 建的**：分支 reflog 的第一条就是它的创建，且时间落在这个仓库某个 den session 运行期间。clone 下来的、session 之外建的都不动，没有 `--any`
+- **删了不丢提交**：上面每个提交都已经在某个远端分支或默认分支（`origin/HEAD`，没有就本地 main/master）上。squash/rebase 合并后 hash 变了，认不出来，这种分支会保留
+- **闲置够久**：最后一次 reflog 和提交时间都早于 `branch.expire`（默认 14 天）；没有在任何 worktree 里检出；不是默认分支
+
+删之前确认分支还指向检查时的提交（`git update-ref -d <ref> <sha>`），并把分支名、提交、上游记进 `~/.den/branches.jsonl`，`den branch --restore <名字>` 可以原样建回来。
+
+分支名对人有意义，所以 `den gc` 默认**不**清分支，要自动清理就打开 `[branch] clean = true`。
 
 ## 命令解析（参考 dcg）
 

@@ -39,6 +39,7 @@ pub struct Config {
     pub hook: HookCfg,
     pub claude_tmp: ClaudeTmpCfg,
     pub worktree: WorktreeCfg,
+    pub branch: BranchCfg,
     pub session: SessionCfg,
     pub snapshot: SnapshotCfg,
     /// agents recognised from a shell (`den init shell`); merged over the
@@ -137,6 +138,21 @@ pub struct WorktreeCfg {
 impl Default for WorktreeCfg {
     fn default() -> Self {
         WorktreeCfg { clean: true, expire: "7d".into() }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BranchCfg {
+    /// also delete safe agent-made branches in `den gc` (off: `den branch --clean` only)
+    pub clean: bool,
+    /// idle time (last reflog entry, commit date) before such a branch goes
+    pub expire: String,
+}
+
+impl Default for BranchCfg {
+    fn default() -> Self {
+        BranchCfg { clean: false, expire: "14d".into() }
     }
 }
 
@@ -294,6 +310,14 @@ expire = "3d"
 # branch/tag/remote, not locked, no running session inside. Branches stay.
 clean = true
 expire = "7d"
+
+[branch]
+# local branches agents made (created during a den session in that repo).
+# `den branch --clean` deletes those idle longer than expire whose commits are
+# all on a remote or the default branch; each is logged, `den branch --restore
+# <name>` brings it back. clean = true lets `den gc` do it too.
+clean = false
+expire = "14d"
 "#;
 
 pub fn global_path() -> PathBuf {
@@ -372,6 +396,7 @@ pub fn load(project: Option<&Path>) -> Result<Config> {
     crate::util::parse_duration(&cfg.delete.confirm_timeout)?;
     crate::util::parse_duration(&cfg.claude_tmp.expire)?;
     crate::util::parse_duration(&cfg.worktree.expire)?;
+    crate::util::parse_duration(&cfg.branch.expire)?;
     crate::util::parse_duration(&cfg.session.expire)?;
     crate::util::parse_size(&cfg.snapshot.copy_limit)?;
     if !["ask", "deny", "allow"].contains(&cfg.hook.opaque.as_str()) {

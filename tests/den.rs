@@ -1017,3 +1017,62 @@ fn gc_cleans_agent_worktrees() {
     assert!(s(&o.stdout).contains("removed 1 agent worktree"), "{}{}", s(&o.stdout), s(&o.stderr));
     assert!(!e.root.join("wt1").exists());
 }
+
+#[test]
+fn branch_clean_deletes_only_safe_agent_branches_and_restores() {
+    let e = Env::new();
+    // the user's own branch, made before any den session
+    git(&e.proj, &["branch", "mine"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    let o = e.run(
+        "set -e
+         c() { git -c user.email=a@b -c user.name=t commit -q --allow-empty -m \"$1\"; }
+         git branch a-merged
+         git checkout -q -b a-work; c work; git checkout -q -
+         git worktree add -q ../wt -b a-wt",
+        "no",
+    );
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    let sha = |b: &str| {
+        let o = Command::new("git").args(["rev-parse", b]).current_dir(&e.proj).output().unwrap();
+        o.status.success().then(|| s(&o.stdout).trim().to_string())
+    };
+    let merged_sha = sha("a-merged").unwrap();
+
+    let l = s(&e.den(&["branch"]).stdout);
+    assert!(l.contains("1 commit(s) only here"), "{l}");
+    assert!(l.contains("checked out"), "{l}");
+
+    // fresh: nothing under the default 14d
+    let o = e.den(&["branch", "--clean"]);
+    assert!(s(&o.stdout).contains("deleted 0"), "{}", s(&o.stdout));
+
+    let o = e.den(&["branch", "--clean", "--older", "0s"]);
+    let out = s(&o.stdout);
+    assert!(out.contains("deleted 1"), "{out}");
+    assert!(sha("a-merged").is_none(), "{out}");
+    for b in ["mine", "a-work", "a-wt"] {
+        assert!(sha(b).is_some(), "{b} deleted: {out}");
+    }
+
+    let o = e.den(&["branch", "--restore", "a-merged"]);
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    assert_eq!(sha("a-merged").as_deref(), Some(merged_sha.as_str()));
+    // a second restore refuses: the branch exists
+    assert!(!e.den(&["branch", "--restore", "a-merged"]).status.success());
+}
+
+#[test]
+fn gc_cleans_branches_only_when_enabled() {
+    let e = Env::new();
+    let o = e.run("git branch a1", "no");
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    let has = |e: &Env| Command::new("git").args(["rev-parse", "-q", "--verify", "a1"]).current_dir(&e.proj).status().unwrap().success();
+    std::fs::write(e.root.join("global.toml"), "[branch]\nexpire = \"0s\"\n").unwrap();
+    e.den(&["gc"]);
+    assert!(has(&e));
+    std::fs::write(e.root.join("global.toml"), "[branch]\nclean = true\nexpire = \"0s\"\n").unwrap();
+    let o = e.den(&["gc"]);
+    assert!(s(&o.stdout).contains("deleted 1 agent branch"), "{}", s(&o.stdout));
+    assert!(!has(&e));
+}

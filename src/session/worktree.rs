@@ -66,7 +66,7 @@ pub struct Worktree {
     pub idle: f64,
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+pub(super) fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let o = Command::new(find_real("git"))
         .arg("-C")
         .arg(dir)
@@ -84,7 +84,7 @@ fn mtime(p: &Path) -> f64 {
 
 /// Live window of a session: start .. end (or now while it runs, or its last
 /// sign of life when it died without an end).
-fn window(s: &Session) -> (f64, f64) {
+pub(super) fn window(s: &Session) -> (f64, f64) {
     let end = match s.meta.end {
         Some(e) => e,
         None if s.meta.running() => f64::INFINITY,
@@ -97,15 +97,15 @@ fn alive(s: &Session) -> bool {
     s.meta.end.is_none() && (s.meta.running() || (s.meta.pid == 0 && now() - s.last_active() < 900.0))
 }
 
-struct Repo {
-    common: PathBuf,
+pub(super) struct Repo {
+    pub common: PathBuf,
     /// any existing dir inside the repo
-    dir: PathBuf,
-    sessions: Vec<Session>,
+    pub dir: PathBuf,
+    pub sessions: Vec<Session>,
 }
 
 /// Repos den sessions ran in (keyed by git common dir), plus `extra` dirs.
-fn repos(extra: &[PathBuf]) -> Vec<Repo> {
+pub(super) fn repos(extra: &[PathBuf]) -> Vec<Repo> {
     let mut out: BTreeMap<PathBuf, Repo> = BTreeMap::new();
     let mut add = |dir: &Path, s: Option<Session>| {
         if !dir.is_dir() {
@@ -316,7 +316,7 @@ pub fn clean(o: &Opts, verbose: bool) -> Result<(usize, usize)> {
     Ok((removed, pruned))
 }
 
-fn tilde(p: &Path) -> String {
+pub(super) fn tilde(p: &Path) -> String {
     let h = home_dir().display().to_string();
     let s = p.display().to_string();
     match s.strip_prefix(&h) {

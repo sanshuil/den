@@ -8,6 +8,7 @@
 //!            →  agent (den run, hooks, shell attach, setup, reports)
 //! tests/layers.rs keeps it that way.
 
+pub mod branch;
 pub mod claudetmp;
 pub mod gc;
 pub mod worktree;
