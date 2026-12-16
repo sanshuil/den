@@ -1076,3 +1076,46 @@ fn gc_cleans_branches_only_when_enabled() {
     assert!(s(&o.stdout).contains("deleted 1 agent branch"), "{}", s(&o.stdout));
     assert!(!has(&e));
 }
+
+#[test]
+fn show_git_lists_what_the_session_did_in_git() {
+    let e = Env::new();
+    // b.txt is committed, then left changed before the session
+    std::fs::write(e.proj.join("b.txt"), "b").unwrap();
+    git(&e.proj, &["add", "b.txt"]);
+    git(&e.proj, &["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "b"]);
+    std::fs::write(e.proj.join("b.txt"), "b2").unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let o = e.run(
+        "set -e
+         c() { git -c user.email=a@b -c user.name=t commit -qam \"$1\"; }
+         echo more >> tracked.txt; c work
+         git checkout -q -b a-feat
+         echo again >> tracked.txt; c second
+         git reset -q --hard HEAD~1
+         git worktree add -q ../wt -b a-wt
+         git clean -fq old.txt || true",
+        "no",
+    );
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    let summary = s(&e.den(&["show", "last"]).stdout);
+    assert!(summary.contains("2 file(s) changed") && summary.contains("--git"), "{summary}");
+    let g = s(&e.den(&["show", "last", "--git"]).stdout);
+    for want in [
+        "M  +1 −1        tracked.txt",
+        "b.txt  (already changed before the session)",
+        "commit: work",
+        "commit: second",
+        "reset: moving to HEAD~1",
+        "a-feat             00000000",
+        "a-wt               00000000",
+        "(worktree added)",
+        "/wt",
+        "git clean -fq old.txt",
+    ] {
+        assert!(g.contains(want), "missing {want:?}:\n{g}");
+    }
+    // the commit before the session is not listed
+    assert!(!g.contains("commit: b\n"), "{g}");
+    assert!(!g.contains("tmp dir"), "{g}");
+}

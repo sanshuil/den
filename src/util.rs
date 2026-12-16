@@ -251,3 +251,13 @@ pub fn append_jsonl<T: serde::Serialize>(p: &Path, v: &T) -> Result<()> {
     std::io::Write::write_all(&mut f, &line)?;
     Ok(())
 }
+
+/// A path with the home dir shown as ~.
+pub fn tilde(p: &Path) -> String {
+    let h = home_dir().display().to_string();
+    let s = p.display().to_string();
+    match s.strip_prefix(&h) {
+        Some(rest) if !h.is_empty() => format!("~{rest}"),
+        _ => s,
+    }
+}

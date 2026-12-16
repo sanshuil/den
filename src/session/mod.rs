@@ -11,6 +11,7 @@
 pub mod branch;
 pub mod claudetmp;
 pub mod gc;
+pub mod gitlog;
 pub mod worktree;
 
 use crate::util::{now, sessions_dir};
@@ -40,6 +41,9 @@ pub struct Meta {
     /// start time of `pid` as ps reports it; guards against pid reuse
     #[serde(default)]
     pub pid_start: Option<String>,
+    /// HEAD of the repo at `cwd` when the session started (`den show --git`)
+    #[serde(default)]
+    pub git_head: Option<String>,
 }
 
 fn default_source() -> String {
@@ -212,6 +216,7 @@ pub fn create_with(
                         agent_session: agent_session.map(String::from),
                         tmp: Some(tmp.display().to_string()),
                         pid_start: crate::util::proc_start(pid),
+                        git_head: gitlog::head(cwd),
                     },
                 };
                 s.save()?;

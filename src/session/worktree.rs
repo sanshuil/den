@@ -17,7 +17,7 @@
 //! Worktrees whose directory is already gone are pruned.
 
 use super::Session;
-use crate::util::{birthtime, canon, find_real, home_dir, human_dur, now, parse_duration};
+use crate::util::{birthtime, canon, find_real, home_dir, human_dur, now, parse_duration, tilde};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
@@ -316,14 +316,6 @@ pub fn clean(o: &Opts, verbose: bool) -> Result<(usize, usize)> {
     Ok((removed, pruned))
 }
 
-pub(super) fn tilde(p: &Path) -> String {
-    let h = home_dir().display().to_string();
-    let s = p.display().to_string();
-    match s.strip_prefix(&h) {
-        Some(rest) if !h.is_empty() => format!("~{rest}"),
-        _ => s,
-    }
-}
 
 /// `den worktree [--clean]`
 pub fn report(clean_: bool, older: Option<String>, any: bool, branches: bool, dry_run: bool, repo: Option<String>) -> Result<()> {

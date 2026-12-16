@@ -54,7 +54,7 @@ pub fn ls() -> Result<()> {
     Ok(())
 }
 
-pub fn show(q: &str) -> Result<()> {
+pub fn show(q: &str, git_only: bool) -> Result<()> {
     let s = session::find(q)?;
     let m = &s.meta;
     println!("session  {}", m.id);
@@ -82,6 +82,10 @@ pub fn show(q: &str) -> Result<()> {
         if let Some(d) = session::claudetmp::find(sid) {
             println!("claude   {} ({})", d.path.display(), human_size(d.bytes));
         }
+    }
+
+    if git_only {
+        return show_git(&s, true);
     }
 
     let tmp = s.tmp();
@@ -151,6 +155,87 @@ pub fn show(q: &str) -> Result<()> {
             l.class,
             l.cmd
         );
+    }
+    show_git(&s, false)
+}
+
+fn is_git_cmd(cmd: &str) -> bool {
+    cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(')).any(|w| w == "git")
+}
+
+/// The git part of `den show`: a summary line, or everything with `--git`.
+fn show_git(s: &Session, full: bool) -> Result<()> {
+    let id = &s.meta.id;
+    let blocked: Vec<_> = audit::entries(s)
+        .into_iter()
+        .filter(|l| is_git_cmd(&l.cmd) && !matches!(l.result.as_str(), "allow" | "trash"))
+        .collect();
+    let dirty = snapshot::existing(&s.dir, &canon(Path::new(&s.meta.cwd)));
+    let Some(r) = session::gitlog::report(s, &dirty) else {
+        println!("\ngit: {} is not in a git repo", s.meta.cwd);
+        return Ok(());
+    };
+    let short = |h: &str| h[..h.len().min(8)].to_string();
+    let (add, del) = r.lines();
+    let base = r.base.as_deref().map(short).unwrap_or_else(|| "?".into());
+    if !full {
+        println!(
+            "\ngit: {}  since {base}: {} file(s) changed (+{add} −{del}), {} operation(s), {} new worktree(s), {} git command(s) blocked",
+            tilde(&r.top),
+            r.files.len(),
+            r.ops.len(),
+            r.worktrees.len(),
+            blocked.len()
+        );
+        if !r.files.is_empty() || !r.ops.is_empty() || !blocked.is_empty() {
+            println!("  details: den show {id} --git");
+        }
+        return Ok(());
+    }
+    println!("\nrepo     {}", tilde(&r.top));
+    if !r.overlap.is_empty() {
+        println!(
+            "note     other den sessions worked in this repo at the same time, their git steps show up here too: {}",
+            r.overlap.join(", ")
+        );
+    }
+    match &r.base {
+        None => println!("\nchanged files: unknown (no HEAD at session start)"),
+        Some(b) => {
+            println!("\nchanged files vs HEAD at start ({}): {} (+{add} −{del})", short(b), r.files.len());
+            for f in &r.files {
+                let n = f.lines.map_or("binary".into(), |(a, d)| format!("+{a} −{d}"));
+                let pre = if f.dirty_before { "  (already changed before the session)" } else { "" };
+                println!("  {}  {:<12} {}{pre}", f.status, n, f.path);
+            }
+            if r.files.iter().any(|f| f.dirty_before) {
+                println!("  before-session state of those: den restore --snapshot <path> --session {id}");
+            }
+        }
+    }
+    println!("\ngit operations (reflog): {}", r.ops.len());
+    for o in &r.ops {
+        println!(
+            "  {}  {:<18} {} → {}  {}",
+            &local_time(o.time, false)[5..],
+            o.refname,
+            short(&o.old),
+            short(&o.new),
+            o.msg
+        );
+    }
+    if !r.ops.is_empty() {
+        println!("  the hash left of → is what the ref pointed to before; keep it with: git branch rescue <hash>");
+    }
+    if !r.worktrees.is_empty() {
+        println!("\nnew worktrees: {}", r.worktrees.len());
+        for w in &r.worktrees {
+            println!("  {}", tilde(w));
+        }
+    }
+    println!("\ngit commands stopped: {}", blocked.len());
+    for l in &blocked {
+        println!("  {}  {:<15} {}", &local_time(l.time, false)[5..], l.result, l.cmd);
     }
     Ok(())
 }

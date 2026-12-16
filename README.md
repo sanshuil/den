@@ -131,7 +131,8 @@ den end <id>                     # 结束并出总结
 
 ```bash
 den ls                       # 所有 session：来源、状态、tmp 大小、新建文件数、回收数、拦截数
-den show last                # 某个 session 的详情（id、id 前缀/后缀、last）
+den show last                # 某个 session 的详情（id、id 前缀/后缀、last），末尾一行 git 摘要
+den show last --git          # 这个 session 在 git 里做了什么：改动的文件、reflog、新 worktree、被拦的 git 命令
 den restore path/to/file     # 从回收站恢复（找最近的那次）
 den restore --session <id> --all
 den restore --snapshot path/to/file [--force]   # 恢复成 session 开始时的样子
@@ -156,6 +157,16 @@ Claude Code 会往 `/tmp/claude-<uid>/<项目>/<session_id>/` 写后台任务输
 - 目录不存在，或者属主不是当前用户，就什么都不做
 
 关掉：`[claude_tmp] clean = false`
+
+## 一个 session 在 git 里做了什么
+
+`den show <id> --git` 不靠记录命令，而是从 git 自己的记录里还原：
+
+- **改动的文件**：和 session 开始时的 HEAD 比（开始时记下；更早的 session 从 reflog 推出来），列出状态和增删行数。开始前就有未提交改动的文件会标出来，它们开始时的样子在快照里
+- **git 操作**：仓库 reflog 里落在 session 运行期间的条目：commit、checkout、reset、rebase、merge、amend、建分支、stash、push（远端跟踪分支的 `update by push`）、fetch。每条都带操作前后的提交，误操作了用左边那个 hash `git branch rescue <hash>` 就能找回
+- **新建的 worktree**，以及被 den 拦下的 git 命令
+
+reflog 不记录是谁做的：同一时间你自己或别的 agent 在同一仓库里的操作也会出现。同期有别的 den session 在这个仓库里时会提示。
 
 ## Agent 留下的 git worktree
 

@@ -18,8 +18,8 @@
 //! branches when `branch.clean = true` (off by default: names mean something
 //! to people).
 
-use super::worktree::{Repo, git, repos, tilde, window};
-use crate::util::{append_jsonl, canon, den_home, expand_tilde, human_dur, now, parse_duration, read_jsonl};
+use super::worktree::{Repo, git, repos, window};
+use crate::util::{tilde, append_jsonl, canon, den_home, expand_tilde, human_dur, now, parse_duration, read_jsonl};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

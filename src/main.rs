@@ -38,7 +38,12 @@ enum Cmd {
     /// List sessions
     Ls,
     /// Show one session (id, id prefix/suffix, or "last")
-    Show { id: String },
+    Show {
+        id: String,
+        /// only what the session did in git: changed files, reflog, worktrees, blocked git commands
+        #[arg(long)]
+        git: bool,
+    },
     /// Remove session folders (tmp + trash + logs)
     Clean {
         id: Option<String>,
@@ -195,7 +200,7 @@ fn main() {
     let res = match cli.cmd {
         Cmd::Run { name, cmd } => run::run(name, cmd),
         Cmd::Ls => report::ls().map(|_| 0),
-        Cmd::Show { id } => report::show(&id).map(|_| 0),
+        Cmd::Show { id, git } => report::show(&id, git).map(|_| 0),
         Cmd::Clean { id, older, ended } => session::gc::clean(id, older, ended).map(|_| 0),
         Cmd::Gc => session::gc::gc(true).map(|_| 0),
         Cmd::Restore {
