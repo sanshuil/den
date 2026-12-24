@@ -66,6 +66,7 @@ den config --edit              # 用 $EDITOR 改配置，保存时校验
 | hook | den 做什么 |
 |---|---|
 | SessionStart | 按 Claude 的 session_id 建好（或在 resume 时复用）session 文件夹并做快照，tmp 目录不在了就重建（重启后 `/tmp` 会被清空），通过 `CLAUDE_ENV_FILE` 把 `TMPDIR` 和 shim 的 PATH 注入给 Bash 工具，并在上下文里提醒模型临时文件放到 `$TMPDIR` |
+| UserPromptSubmit | 记下新一轮回答开始，让弹窗里选的“本次回答内不再问”到此失效 |
 | PreToolUse(Bash) | 记一次心跳（gc 据此判断 session 闲置了多久）；把 `/bin/rm`、`/usr/bin/git` 这类绝对路径改写成 `rm`/`git`，让 shim 能拦到；shim 看不到的删除（`find -delete`、`sudo rm`、`python os.remove`、`rsync --delete`、`git reset --hard`、`git checkout .`、`git restore`、`git stash drop`）交给 Claude Code 自己的确认框（`hook.opaque = "ask"`，也可以设成 deny） |
 | SessionEnd | 统计这次在项目里新建的文件，关闭 session，打印总结，清掉过期的 session |
 
@@ -139,6 +140,7 @@ den restore --snapshot path/to/file [--force]   # 恢复成 session 开始时的
 den clean <id> | --older 3d | --ended
 den gc
 den check-delete <paths…>    # 只判断不删，输出 JSON
+den forget last              # 清掉弹窗里记住的选择，重新开始问
 den explain "<command>"      # 看 hook 会怎么处理一条命令
 den claude-tmp [--dry-run|--clean] [--older 12h]   # Claude Code 自己的 /tmp/claude-<uid>
 den worktree [--dry-run|--clean] [--older 2d] [--any] [--branches] [--repo P]   # agent 留下的 git worktree
@@ -258,6 +260,12 @@ PreToolUse 不是对整条命令跑正则，而是先把命令解析一遍，只
 - 删目录（`-r`）按里面**最严格**的那个文件算。
 - 一条命令影响超过 `bulk_threshold` 个文件，就升一级（allow→trash→confirm）。
 - 弹窗默认按钮是 Block，超时也算 Block。点了 Allow，文件也是进回收站，不会直接删掉。
+- 弹窗可以记住选择。如果删的全是本 session 新建的文件，只是因为数量超过 `bulk_threshold` 才弹窗，就会多一个 Remember... 按钮，点了再选多久：
+  - This reply：到你发下一条消息为止（要有 UserPromptSubmit hook，目前只有 Claude Code；其他 agent 这里是 Just once）
+  - 30 minutes
+  - Whole session：到 session 结束
+
+  期限内，直接位于同一目录下的新建文件再批量删就不问了，照样进回收站。换目录会重新问，session 之前就有的文件永远会问。`den show` 列出记住的目录，`den forget <id>` 清掉。
 - 被拒绝时 agent 会收到一条提示：让用户自己删，或者把临时文件放到 `$TMPDIR`。
 - den 内部出任何错，一律按拒绝处理，绝不会退回去直接执行真的 `rm`。
 - 不在 session 里时，shim 完全透明。

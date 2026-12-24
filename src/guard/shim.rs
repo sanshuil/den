@@ -1,6 +1,7 @@
 use super::classify::{Class, Ctx, Scan};
 use crate::config::Action;
 use super::audit::DeleteLog;
+use super::remember::{self, Span};
 use crate::util::{canon, find_real, human_size, now, parse_duration, resolve, shims_dir};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
@@ -96,12 +97,35 @@ fn run(name: &str, args: &[OsString]) -> Result<i32> {
     let mut action = scan.action;
     let mut result = action.as_str().to_string();
     if action == Action::Confirm {
-        if confirm(&ctx, &req, &scan)? {
-            action = Action::Trash;
-            result = "confirmed".into();
+        let sd = ctx.session_dir.clone().context("no session dir")?;
+        // Only deletes that ask for their size alone, all files this session
+        // made. A policy of created = "confirm" keeps asking.
+        let dirs = if scan.worst == Class::Created && ctx.action_for(Class::Created) < Action::Confirm {
+            remember::dirs(&req.targets)
         } else {
-            action = Action::Deny;
-            result = "confirm_refused".into();
+            None
+        };
+        if dirs.is_some() && remember::covers(&sd, &req.targets) {
+            action = Action::Trash;
+            result = "remembered".into();
+        } else {
+            match confirm(&ctx, &req, &scan, dirs.as_deref(), remember::turn(&sd).is_some())? {
+                Answer::Block => {
+                    action = Action::Deny;
+                    result = "confirm_refused".into();
+                }
+                Answer::Once => {
+                    action = Action::Trash;
+                    result = "confirmed".into();
+                }
+                Answer::Remember(span) => {
+                    action = Action::Trash;
+                    result = "confirmed".into();
+                    if let Err(e) = remember::add(&sd, dirs.as_deref().unwrap_or_default(), span) {
+                        eprintln!("den: could not remember the answer: {e:#}");
+                    }
+                }
+            }
         }
     }
     let log = |result: &str| {
@@ -421,7 +445,15 @@ fn as_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn confirm(ctx: &Ctx, req: &Req, scan: &Scan) -> Result<bool> {
+enum Answer {
+    Block,
+    Once,
+    Remember(Span),
+}
+
+/// Ask the user. `dirs`: what "Remember" would cover (None = not offered);
+/// `reply`: den can tell when the agent's current reply is over.
+fn confirm(ctx: &Ctx, req: &Req, scan: &Scan, dirs: Option<&[PathBuf]>, reply: bool) -> Result<Answer> {
     let timeout = parse_duration(&ctx.cfg.delete.confirm_timeout)?.max(1.0) as u64;
     let mut list: Vec<String> = req.targets.iter().take(8).map(|p| ctx.display(p)).collect();
     if req.targets.len() > 8 {
@@ -442,7 +474,54 @@ fn confirm(ctx: &Ctx, req: &Req, scan: &Scan) -> Result<bool> {
         human_size(scan.bytes),
         list.join("\n"),
     );
-    Ok(dialog(&text, "Allow delete", timeout))
+    let Some(dirs) = dirs else {
+        return Ok(if dialog(&text, ALLOW, timeout) { Answer::Once } else { Answer::Block });
+    };
+    // test builds only, like DEN_CONFIRM=yes
+    if cfg!(debug_assertions) {
+        match std::env::var("DEN_CONFIRM").ok().as_deref() {
+            Some("yes") => return Ok(Answer::Once),
+            Some("reply") if reply => return Ok(Answer::Remember(Span::Reply)),
+            Some("minutes") => return Ok(Answer::Remember(Span::Minutes)),
+            Some("session") => return Ok(Answer::Remember(Span::Session)),
+            _ => {}
+        }
+    }
+    if no_dialog() {
+        return Ok(Answer::Block);
+    }
+    const REMEMBER: &str = "Remember...";
+    match ask(&text, &["Block", REMEMBER, ALLOW], true, timeout).as_deref() {
+        Some(ALLOW) => {}
+        Some(REMEMBER) => return Ok(ask_span(dirs, reply, timeout.min(30)).map_or(Answer::Once, Answer::Remember)),
+        _ => return Ok(Answer::Block),
+    }
+    Ok(Answer::Once)
+}
+
+/// Second step of "Remember...": for how long. No answer = just this once.
+fn ask_span(dirs: &[PathBuf], reply: bool, timeout: u64) -> Option<Span> {
+    let minutes = format!("{} minutes", remember::MINUTES);
+    let first = if reply { "This reply" } else { "Just once" };
+    let list: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+    let text = format!(
+        "Stop asking about large deletes of files this session created, directly in:\n{}\n\n\
+         They still go to the session trash. Files from before the session always ask.\n\
+         Undo: den forget <session>\n\nNo answer in {timeout}s = just this once.",
+        list.join("\n")
+    );
+    match ask(&text, &[first, &minutes, "Whole session"], false, timeout)?.as_str() {
+        "This reply" => Some(Span::Reply),
+        "Whole session" => Some(Span::Session),
+        b if b == minutes => Some(Span::Minutes),
+        _ => None,
+    }
+}
+
+const ALLOW: &str = "Allow delete";
+
+fn no_dialog() -> bool {
+    !cfg!(target_os = "macos") || std::env::var("DEN_CONFIRM").is_ok_and(|v| v == "no")
 }
 
 /// A blocking yes/no for the user; no answer, no GUI or any error is a no.
@@ -450,31 +529,43 @@ fn confirm(ctx: &Ctx, req: &Req, scan: &Scan) -> Result<bool> {
 pub fn dialog(text: &str, yes: &str, timeout: u64) -> bool {
     // "yes" would let the agent answer for the user (`DEN_CONFIRM=yes rm …`),
     // so only test builds take it; "no" (headless machines) is always safe.
-    match std::env::var("DEN_CONFIRM").ok().as_deref() {
-        Some("yes") if cfg!(debug_assertions) => return true,
-        Some("no") => return false,
-        _ => {}
+    if cfg!(debug_assertions) && std::env::var("DEN_CONFIRM").is_ok_and(|v| v == "yes") {
+        return true;
     }
-    if !cfg!(target_os = "macos") {
-        return false;
-    }
-    let script = format!(
-        "display dialog \"{}\" with title \"den · delete confirmation\" buttons {{\"Block\", \"{yes}\"}} default button \"Block\" cancel button \"Block\" with icon caution giving up after {timeout}",
-        as_escape(text)
-    );
-    let out = Command::new("/usr/bin/osascript")
+    !no_dialog() && ask(text, &["Block", yes], true, timeout).as_deref() == Some(yes)
+}
+
+/// The first button is the default; with `cancel` it is Esc's too.
+fn script(text: &str, buttons: &[&str], cancel: bool, timeout: u64) -> String {
+    let list: Vec<String> = buttons.iter().map(|b| format!("\"{}\"", as_escape(b))).collect();
+    let cancel = if cancel { format!(" cancel button {}", list[0]) } else { String::new() };
+    format!(
+        "display dialog \"{}\" with title \"den · delete confirmation\" buttons {{{}}} default button {}{cancel} with icon caution giving up after {timeout}",
+        as_escape(text),
+        list.join(", "),
+        list[0],
+    )
+}
+
+/// The button the user clicked; None = cancelled, timed out or no GUI.
+fn ask(text: &str, buttons: &[&str], cancel: bool, timeout: u64) -> Option<String> {
+    let o = Command::new("/usr/bin/osascript")
         .arg("-e")
-        .arg(script)
+        .arg(script(text, buttons, cancel, timeout))
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            let s = String::from_utf8_lossy(&o.stdout);
-            s.contains(&format!("button returned:{yes}")) && !s.contains("gave up:true")
-        }
-        _ => false,
+        .output()
+        .ok()?;
+    if !o.status.success() {
+        return None;
     }
+    clicked(&String::from_utf8_lossy(&o.stdout), buttons)
+}
+
+/// Parse "button returned:X, gave up:false".
+fn clicked(out: &str, buttons: &[&str]) -> Option<String> {
+    let b = out.trim().strip_prefix("button returned:")?.strip_suffix(", gave up:false")?;
+    buttons.contains(&b).then(|| b.to_string())
 }
 
 /// Point ~/.den/shims/{rm,…} at this binary.
@@ -495,4 +586,35 @@ pub fn ensure_shims() -> Result<PathBuf> {
         std::fs::rename(&tmp, &link).with_context(|| format!("rename to {}", link.display()))?;
     }
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_answers() {
+        let b = ["Block", "Remember...", ALLOW];
+        assert_eq!(clicked("button returned:Allow delete, gave up:false\n", &b).as_deref(), Some(ALLOW));
+        assert_eq!(clicked("button returned:Remember..., gave up:false\n", &b).as_deref(), Some("Remember..."));
+        assert_eq!(clicked("button returned:, gave up:true\n", &b), None);
+        assert_eq!(clicked("", &b), None);
+    }
+
+    /// Compile, don't run: a syntax error would block every delete.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dialog_scripts_compile() {
+        let d = tempfile::tempdir().unwrap();
+        for (b, c) in [(&["Block", "Remember...", ALLOW][..], true), (&["This reply", "30 minutes", "Whole session"][..], false)] {
+            let st = Command::new("/usr/bin/osacompile")
+                .arg("-o")
+                .arg(d.path().join("x.scpt"))
+                .arg("-e")
+                .arg(script("a \"quoted\" \\ text\nline 2 …", b, c, 5))
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+    }
 }

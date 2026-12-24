@@ -44,6 +44,8 @@ enum Cmd {
         #[arg(long)]
         git: bool,
     },
+    /// Drop the delete answers remembered for a session, so den asks again
+    Forget { id: String },
     /// Remove session folders (tmp + trash + logs)
     Clean {
         id: Option<String>,
@@ -201,6 +203,7 @@ fn main() {
         Cmd::Run { name, cmd } => run::run(name, cmd),
         Cmd::Ls => report::ls().map(|_| 0),
         Cmd::Show { id, git } => report::show(&id, git).map(|_| 0),
+        Cmd::Forget { id } => guard::remember::forget(&id).map(|_| 0),
         Cmd::Clean { id, older, ended } => session::gc::clean(id, older, ended).map(|_| 0),
         Cmd::Gc => session::gc::gc(true).map(|_| 0),
         Cmd::Restore {

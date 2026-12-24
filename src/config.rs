@@ -270,7 +270,8 @@ created  = "trash"    # files this session created
 existing = "confirm"  # files that existed before the session (or tracked by git)
 outside  = "deny"     # pre-existing files outside the project
 
-# more than N files in one command -> one level stricter (allow -> trash -> confirm)
+# more than N files in one command -> one level stricter (allow -> trash -> confirm);
+# for files this session created that dialog can be told to remember the answer
 bulk_threshold = 20
 # unanswered dialog counts as Block
 confirm_timeout = "60s"

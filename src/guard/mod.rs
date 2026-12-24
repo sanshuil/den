@@ -4,6 +4,7 @@
 //! - shim: rm, rmdir, unlink, git clean (and mktemp) via PATH; fail closed
 //! - analyze, lex, inline: the hook's static check of shell commands for
 //!   deletes the shim can't see
+//! - remember: "don't ask again" answers of the delete dialog
 //! - audit: deletes.log
 //!
 //! Uses: session, recovery. Used by: agent.
@@ -13,6 +14,7 @@ pub mod audit;
 pub mod classify;
 pub mod inline;
 pub mod lex;
+pub mod remember;
 pub mod shim;
 
 use crate::config::Action;

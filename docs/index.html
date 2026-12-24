@@ -157,7 +157,7 @@ footer { border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--m
   </table>
   </div>
   <ul class="plain">
-    <li>删目录时按里面最严格的那个文件算；一条命令影响的文件太多会自动升一级。</li>
+    <li>删目录时按里面最严格的那个文件算；一条命令影响的文件太多会自动升一级。如果删的都是这个 session 新建的文件，弹窗可以记住你的选择：本次回答、30 分钟或整个 session。</li>
     <li><code>find -delete</code>、<code>git reset --hard</code>、<code>sudo rm</code>、<code>python os.remove</code> 这类绕过 <code>rm</code> 的写法，会在命令执行前被识别出来并要求确认。</li>
     <li>den 自己出错时一律按拒绝处理，不会退回去执行真的 <code>rm</code>。不在 session 里时完全透明。</li>
   </ul>
@@ -170,7 +170,7 @@ footer { border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--m
   <table>
     <thead><tr><th>agent</th><th>怎么接入</th><th>需要你做什么</th></tr></thead>
     <tbody>
-      <tr><td>Claude Code</td><td>它自己的 hook（SessionStart、PreToolUse、SessionEnd）</td><td>不用做，照常用 <code>claude</code></td></tr>
+      <tr><td>Claude Code</td><td>它自己的 hook（SessionStart、UserPromptSubmit、PreToolUse、SessionEnd）</td><td>不用做，照常用 <code>claude</code></td></tr>
       <tr><td>Alma</td><td>它启动的 zsh，靠环境变量识别</td><td>不用做</td></tr>
       <tr><td>shell 里带会话 id 变量的其他 agent</td><td>同上</td><td>在配置里加两行 <code>[agents.名字]</code></td></tr>
       <tr><td>其余（Codex、aider 等）</td><td>由 den 启动</td><td><code>den run -- codex</code></td></tr>
@@ -211,7 +211,7 @@ den explain "git reset --hard"</pre>
 <pre><span class="g">ok </span> binary  ~/.local/bin/den
 <span class="g">ok </span> config  ~/.config/den/config.toml
 <span class="g">ok </span> shims   ~/.den/shims (rm rmdir unlink git mktemp)
-<span class="g">ok </span> claude  SessionStart, PreToolUse(Bash), SessionEnd in ~/.claude/settings.json
+<span class="g">ok </span> claude  SessionStart, UserPromptSubmit, PreToolUse(Bash), SessionEnd in ~/.claude/settings.json
 <span class="g">ok </span> shell   zsh, agents: alma, claude
 <span class="g">ok </span> skill   ~/.agents/skills/den, ~/.claude/skills/den</pre>
       <ul class="plain">

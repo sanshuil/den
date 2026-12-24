@@ -1119,3 +1119,60 @@ fn show_git_lists_what_the_session_did_in_git() {
     assert!(!g.contains("commit: b\n"), "{g}");
     assert!(!g.contains("tmp dir"), "{g}");
 }
+
+#[test]
+fn remembered_answer_covers_only_created_files_in_that_dir() {
+    let e = Env::new();
+    // big DIR: a dir with 25 new files; DEN_CONFIRM is the user's answer
+    let o = e.run(
+        "big() { mkdir -p $1; for i in $(seq 25); do touch $1/f$i; done; }
+         mkdir out other
+         big out/a; DEN_CONFIRM=session rm -r out/a; echo first=$?
+         big out/b; rm -r out/b; echo same=$?
+         big other/c; rm -r other/c; echo elsewhere=$?
+         big out/d; rm -r out/d old.txt; echo existing=$?
+         den=$(readlink $(command -v rm)); $den show last; $den forget last
+         rm -r out/d; echo forgotten=$?",
+        "no",
+    );
+    let out = s(&o.stdout);
+    for want in ["first=0", "same=0", "elsewhere=1", "existing=1", "forgotten=1", "(whole session)", "forgot 1 "] {
+        assert!(out.contains(want), "missing {want}: {out} {}", s(&o.stderr));
+    }
+    assert!(e.proj.join("old.txt").exists());
+    let log = std::fs::read_to_string(e.session_dir().join("deletes.log")).unwrap();
+    assert_eq!(log.matches("\"result\":\"remembered\"").count(), 1, "{log}");
+    // still restorable
+    assert_eq!(std::fs::read_to_string(e.session_dir().join("trash.jsonl")).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn answer_for_this_reply_ends_with_the_next_prompt() {
+    let e = Env::new();
+    let envf = e.root.join("claude-env.sh");
+    hook(&e, ev(&e, "SessionStart", serde_json::json!({"source": "startup"})), Some(&envf));
+    let del = |confirm: &str| {
+        let script = format!(". {}; mkdir -p out/a; for i in $(seq 25); do touch out/a/f$i; done; rm -r out/a", envf.display());
+        let mut c = Command::new("bash");
+        c.args(["-c", &script])
+            .current_dir(&e.proj)
+            .env("DEN_HOME", &e.home)
+            .env("DEN_CONFIG", e.root.join("global.toml"))
+            .env("DEN_TMP_ROOT", e.root.join("tmproot"))
+            .env("DEN_CONFIRM", confirm);
+        c.output().unwrap().status.success()
+    };
+    let prompt = || hook(&e, ev(&e, "UserPromptSubmit", serde_json::json!({"prompt": "hi"})), None);
+    assert!(prompt().stdout.is_empty()); // stdout would go into the model's context
+    assert!(!del("no"));
+    assert!(del("reply"));
+    assert!(del("no"));
+    prompt();
+    assert!(!del("no"));
+    // a session answer outlives the prompt, not the session
+    assert!(del("session"));
+    prompt();
+    assert!(del("no"));
+    hook(&e, ev(&e, "SessionEnd", serde_json::json!({"reason": "exit"})), None);
+    assert!(!e.session_dir().join("grants.jsonl").exists());
+}

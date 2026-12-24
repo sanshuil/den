@@ -262,7 +262,7 @@ pub fn doctor() -> Result<i32> {
     } else if found.iter().any(|(_, c)| *c != want) {
         check("claude", St::Bad, format!("hooks in {} run another den: {}", tilde(&settings), found[0].1))
     } else {
-        check("claude", St::Ok, format!("SessionStart, PreToolUse(Bash), SessionEnd in {}", tilde(&settings)))
+        check("claude", St::Ok, format!("SessionStart, UserPromptSubmit, PreToolUse(Bash), SessionEnd in {}", tilde(&settings)))
     });
 
     let line = attach::startup_line();

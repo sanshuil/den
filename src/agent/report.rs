@@ -1,6 +1,6 @@
 //! `den ls` and `den show`.
 
-use crate::guard::audit;
+use crate::guard::{audit, remember};
 use crate::recovery::{snapshot, trash};
 use crate::session::{self, Session};
 use crate::util::*;
@@ -145,6 +145,15 @@ pub fn show(q: &str, git_only: bool) -> Result<()> {
         println!("  restore: den restore <path>  |  den restore --session {} --all", m.id);
     }
 
+    let grants = remember::active(&s.dir);
+    if !grants.is_empty() {
+        println!("\nremembered delete answers: {}", grants.len());
+        for g in &grants {
+            println!("  {}  ({})", g.dir, g.span());
+        }
+        println!("  ask again: den forget {}", m.id);
+    }
+
     let logs = audit::entries(&s);
     println!("\ndelete log: {} decision(s)", logs.len());
     for l in logs.iter().rev().take(15).rev() {
@@ -168,7 +177,7 @@ fn show_git(s: &Session, full: bool) -> Result<()> {
     let id = &s.meta.id;
     let blocked: Vec<_> = audit::entries(s)
         .into_iter()
-        .filter(|l| is_git_cmd(&l.cmd) && !matches!(l.result.as_str(), "allow" | "trash"))
+        .filter(|l| is_git_cmd(&l.cmd) && !matches!(l.result.as_str(), "allow" | "trash" | "confirmed" | "remembered" | "attach_allowed"))
         .collect();
     let dirty = snapshot::existing(&s.dir, &canon(Path::new(&s.meta.cwd)));
     let Some(r) = session::gitlog::report(s, &dirty) else {

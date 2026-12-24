@@ -1,8 +1,10 @@
 //! Agent hook integration (rtk-style): the agent calls `den hook claude` on
-//! SessionStart / PreToolUse / SessionEnd, so no `den run` wrapper is needed.
+//! SessionStart / UserPromptSubmit / PreToolUse / SessionEnd, so no `den run` wrapper is needed.
 //!
 //! - SessionStart: create (or resume) the den session for the agent's
 //!   session_id and export TMPDIR / PATH (shims) via CLAUDE_ENV_FILE.
+//! - UserPromptSubmit: a new reply starts; delete answers remembered for the
+//!   last one end.
 //! - PreToolUse(Bash): rewrite absolute /bin/rm etc. to bare names so the shim
 //!   sees them; deletes the shim can never see (find -delete, sudo rm, python
 //!   os.remove, git reset --hard …) go to the agent's own permission prompt.
@@ -55,6 +57,13 @@ fn handle_claude(input: &str) -> Result<Option<Value>> {
     }
     match event {
         "SessionStart" => session_start(sid, &cwd),
+        "UserPromptSubmit" => {
+            if let Some(s) = session::find_agent("claude", sid) {
+                s.touch();
+                crate::guard::remember::new_turn(&s.dir)?;
+            }
+            Ok(None)
+        }
         "PreToolUse" => pre_tool_use(&v, sid, &cwd),
         "SessionEnd" => session_end(sid),
         _ => Ok(None),
@@ -191,6 +200,7 @@ fn session_end(sid: &str) -> Result<Option<Value>> {
     let Some(mut s) = session::find_agent("claude", sid) else {
         return Ok(None);
     };
+    crate::guard::remember::clear(&s.dir)?;
     if s.meta.source != "claude" {
         return Ok(None); // owned by `den run`, which closes it itself
     }
@@ -277,6 +287,7 @@ fn pre_tool_use(v: &Value, sid: &str, cwd: &Path) -> Result<Option<Value>> {
 
 const EVENTS: &[(&str, Option<&str>)] = &[
     ("SessionStart", None),
+    ("UserPromptSubmit", None),
     ("PreToolUse", Some("Bash")),
     ("SessionEnd", None),
 ];
