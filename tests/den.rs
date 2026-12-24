@@ -1176,3 +1176,35 @@ fn answer_for_this_reply_ends_with_the_next_prompt() {
     hook(&e, ev(&e, "SessionEnd", serde_json::json!({"reason": "exit"})), None);
     assert!(!e.session_dir().join("grants.jsonl").exists());
 }
+
+#[test]
+fn resume_after_gc_drops_the_old_sessions_env() {
+    let e = Env::new();
+    let dir = e.root.join("session-env");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (f1, f2) = (dir.join("sessionstart-hook-1.sh"), dir.join("sessionstart-hook-2.sh"));
+    let start = |f: &Path| hook(&e, ev(&e, "SessionStart", serde_json::json!({"source": "resume"})), Some(f));
+
+    // first run: den was hook 2, and another hook's line is in that file too
+    start(&f2);
+    let old = e.session_dir();
+    let other = "export OTHER='1'\n";
+    std::fs::write(&f2, std::fs::read_to_string(&f2).unwrap() + other).unwrap();
+    // a second start of the same session adds nothing
+    let before = std::fs::read_to_string(&f2).unwrap();
+    start(&f2);
+    assert_eq!(std::fs::read_to_string(&f2).unwrap(), before);
+
+    // the session is collected; den is hook 1 now
+    std::fs::remove_dir_all(&old).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    start(&f1);
+    let new = e.session_dir();
+    assert_ne!(old, new);
+    let o = Command::new("bash")
+        .args(["-c", &format!(". {}; . {}; echo $DEN_SESSION_DIR; echo x > $TMPDIR/f && echo wrote=$OTHER", f1.display(), f2.display())])
+        .output()
+        .unwrap();
+    let out = s(&o.stdout);
+    assert!(out.contains(new.to_str().unwrap()) && out.contains("wrote=1"), "{out} {}", s(&o.stderr));
+}

@@ -100,6 +100,60 @@ pub fn env_script(s: &Session) -> Result<String> {
     Ok(out)
 }
 
+/// Byte ranges of the `env_script` blocks in `text` that belong to a session
+/// other than `id`.
+fn stale_blocks(text: &str, id: &str) -> Vec<std::ops::Range<usize>> {
+    const KEYS: [&str; 7] = ["DEN_SESSION", "DEN_SESSION_DIR", "DEN_PROJECT", "DEN_START", "TMPDIR", "TMP", "TEMP"];
+    let own = format!("export DEN_SESSION={}", shell_quote(id));
+    let mut lines = vec![];
+    let mut at = 0;
+    for l in text.split_inclusive('\n') {
+        lines.push((at, l));
+        at += l.len();
+    }
+    lines
+        .windows(KEYS.len() + 1)
+        .filter(|w| {
+            KEYS.iter().zip(*w).all(|(k, (_, l))| l.starts_with(&format!("export {k}='")))
+                && w[KEYS.len()].1.starts_with("case \":$PATH:\" in ")
+                && w[0].1.trim_end() != own
+        })
+        .map(|w| w[0].0..w[KEYS.len()].0 + w[KEYS.len()].1.len())
+        .collect()
+}
+
+/// Claude keeps the env files of earlier starts of a session and sources all
+/// of them, `sessionstart-hook-<n>.sh` in order. When the den session behind
+/// one was collected and a new one made, the old exports could win. Blank
+/// them, in `f` and the files beside it. In place, same length: another hook
+/// may be appending to its file right now. Blocks of the current session stay,
+/// so two den hooks running at once can't erase each other's.
+fn drop_stale_env(f: &Path, id: &str) {
+    let is_hook_env = |p: &Path| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("sessionstart-hook-") && n.ends_with(".sh"))
+    };
+    let mut files = vec![f.to_path_buf()];
+    if is_hook_env(f)
+        && let Some(rd) = f.parent().and_then(|d| std::fs::read_dir(d).ok())
+    {
+        files.extend(rd.flatten().map(|e| e.path()).filter(|p| p != f && is_hook_env(p)));
+    }
+    for p in files {
+        use std::os::unix::fs::FileExt;
+        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let stale = stale_blocks(&text, id);
+        if stale.is_empty() {
+            continue;
+        }
+        let r = std::fs::OpenOptions::new().write(true).open(&p).and_then(|fh| {
+            stale.iter().try_for_each(|b| fh.write_all_at(&vec![b'\n'; b.len()], b.start as u64))
+        });
+        if let Err(e) = r {
+            eprintln!("den hook: stale env in {}: {e}", p.display());
+        }
+    }
+}
+
 /// Process id of the agent itself (hooks run under `sh -c`).
 fn agent_pid() -> u32 {
     fn ps(field: &str, pid: u32) -> Option<String> {
@@ -177,8 +231,13 @@ fn session_start(sid: &str, cwd: &Path) -> Result<Option<Value>> {
     std::fs::write(s.dir.join("env.sh"), &env)?;
     if let Some(f) = std::env::var_os("CLAUDE_ENV_FILE").filter(|f| !f.is_empty()) {
         use std::io::Write;
-        let mut fh = std::fs::OpenOptions::new().create(true).append(true).open(&f)?;
-        fh.write_all(env.as_bytes())?;
+        let f = PathBuf::from(f);
+        drop_stale_env(&f, &s.meta.id);
+        // resumed: our lines may be there already
+        if !std::fs::read_to_string(&f).is_ok_and(|c| c.contains(&env)) {
+            let mut fh = std::fs::OpenOptions::new().create(true).append(true).open(&f)?;
+            fh.write_all(env.as_bytes())?;
+        }
         // the Bash tool's shell now carries the session env; without this
         // marker PreToolUse sources env.sh in front of every command instead
         std::fs::write(s.dir.join(ENV_INJECTED), b"")?;
