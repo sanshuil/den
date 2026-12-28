@@ -1208,3 +1208,56 @@ fn resume_after_gc_drops_the_old_sessions_env() {
     let out = s(&o.stdout);
     assert!(out.contains(new.to_str().unwrap()) && out.contains("wrote=1"), "{out} {}", s(&o.stderr));
 }
+
+#[test]
+fn clean_blocked_carries_out_stopped_deletes() {
+    let e = Env::new();
+    let out = e.root.join("outside");
+    for d in ["junk", "changed", "repo/.git", "empty"] {
+        std::fs::create_dir_all(out.join(d)).unwrap();
+    }
+    for f in ["junk/a", "changed/a", "repo/a"] {
+        std::fs::write(out.join(f), "x").unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(1100));
+    // outside = deny; old.txt = asked, refused
+    e.run("for d in junk changed repo; do rm -r ../outside/$d; done; rm ../outside/junk/a; rmdir ../outside/empty; rm old.txt", "no");
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(out.join("changed/a"), "new").unwrap();
+    std::fs::write(out.join("empty/now-used"), "x").unwrap();
+    let id = e.session_dir().file_name().unwrap().to_string_lossy().into_owned();
+    let clean = |args: &[&str], confirm: &str| {
+        let mut c = e.cmd(&["clean", "--blocked"]);
+        c.args(args).env("DEN_CONFIRM", confirm).output().unwrap()
+    };
+
+    let o = clean(&["--ended", "--dry-run"], "yes");
+    let t = s(&o.stdout);
+    assert!(t.contains("1 blocked delete(s)") && t.contains("changed since") && t.contains(".git inside"), "{t}");
+    assert!(t.contains("no longer empty") && t.contains("--refused"), "{t}");
+    // started less than 7d ago: not selected
+    assert!(s(&clean(&["--older", "7d"], "yes").stdout).contains("from 0 session(s)"));
+    // the user says no
+    assert_eq!(clean(&[&id], "no").status.code(), Some(1));
+    assert!(out.join("junk/a").exists());
+
+    let o = clean(&["--older", "0s"], "yes");
+    assert!(o.status.success(), "{}{}", s(&o.stdout), s(&o.stderr));
+    assert!(!out.join("junk").exists());
+    for keep in ["changed/a", "repo/a", "empty/now-used"] {
+        assert!(out.join(keep).exists(), "{keep}");
+    }
+    assert!(e.proj.join("old.txt").exists());
+    assert!(e.home.join("sessions").join(&id).exists());
+
+    let o = clean(&[&id, "--refused"], "yes");
+    assert!(!e.proj.join("old.txt").exists(), "{}{}", s(&o.stdout), s(&o.stderr));
+
+    // both are restorable, also after the blocked session itself is gone
+    assert!(e.den(&["clean", &id]).status.success());
+    for p in [e.proj.join("old.txt"), out.join("junk")] {
+        assert!(e.den(&["restore", p.to_str().unwrap()]).status.success());
+        assert!(p.exists());
+    }
+    assert!(!e.den(&["clean", &id, "--dry-run"]).status.success()); // needs --blocked
+}

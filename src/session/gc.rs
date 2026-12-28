@@ -11,8 +11,9 @@ fn remove_session(s: &Session) -> Result<u64> {
     Ok(size)
 }
 
-pub fn clean(id: Option<String>, older: Option<String>, ended: bool) -> Result<()> {
-    let targets: Vec<Session> = if let Some(q) = id {
+/// The sessions a `den clean` command line names (running ones included).
+pub fn select(id: Option<String>, older: Option<String>, ended: bool) -> Result<Vec<Session>> {
+    Ok(if let Some(q) = id {
         vec![super::find(&q)?]
     } else if let Some(o) = older {
         let secs = parse_duration(&o)?;
@@ -23,8 +24,12 @@ pub fn clean(id: Option<String>, older: Option<String>, ended: bool) -> Result<(
     } else if ended {
         super::all()
     } else {
-        bail!("usage: den clean <id> | --older 3d | --ended");
-    };
+        bail!("usage: den clean <id> | --older 3d | --ended  [--blocked [--refused] [--dry-run]]");
+    })
+}
+
+pub fn clean(id: Option<String>, older: Option<String>, ended: bool) -> Result<()> {
+    let targets = select(id, older, ended)?;
     let (mut n, mut freed) = (0, 0u64);
     for s in targets {
         if s.meta.running() {

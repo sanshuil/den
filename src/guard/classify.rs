@@ -80,6 +80,12 @@ impl Ctx {
         Ctx::build(session, session_dir, project, cwd, start)
     }
 
+    /// The guard's view of a recorded session, from outside it.
+    pub fn for_session(s: &crate::session::Session) -> Result<Ctx> {
+        let project = canon(Path::new(&s.meta.cwd));
+        Ctx::build(Some(s.meta.id.clone()), Some(canon(&s.dir)), project.clone(), project, s.meta.start)
+    }
+
     fn build(
         session: Option<String>,
         session_dir: Option<PathBuf>,

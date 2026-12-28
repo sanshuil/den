@@ -46,7 +46,8 @@ enum Cmd {
     },
     /// Drop the delete answers remembered for a session, so den asks again
     Forget { id: String },
-    /// Remove session folders (tmp + trash + logs)
+    /// Remove session folders (tmp + trash + logs), or with --blocked the
+    /// files their agents tried to delete and den blocked
     Clean {
         id: Option<String>,
         /// Remove sessions started more than this long ago, e.g. 3d
@@ -55,6 +56,16 @@ enum Cmd {
         /// Remove all ended sessions
         #[arg(long)]
         ended: bool,
+        /// Keep the sessions; trash what they tried to delete and den blocked,
+        /// if it is still there unchanged. Asks first
+        #[arg(long)]
+        blocked: bool,
+        /// with --blocked: also deletes you were asked about and did not approve
+        #[arg(long, requires = "blocked")]
+        refused: bool,
+        /// with --blocked: only list
+        #[arg(long, requires = "blocked")]
+        dry_run: bool,
     },
     /// Remove ended sessions older than tmp.expire
     Gc,
@@ -204,7 +215,10 @@ fn main() {
         Cmd::Ls => report::ls().map(|_| 0),
         Cmd::Show { id, git } => report::show(&id, git).map(|_| 0),
         Cmd::Forget { id } => guard::remember::forget(&id).map(|_| 0),
-        Cmd::Clean { id, older, ended } => session::gc::clean(id, older, ended).map(|_| 0),
+        Cmd::Clean { id, older, ended, blocked: true, refused, dry_run } => {
+            guard::leftover::clean(id, older, ended, refused, dry_run)
+        }
+        Cmd::Clean { id, older, ended, .. } => session::gc::clean(id, older, ended).map(|_| 0),
         Cmd::Gc => session::gc::gc(true).map(|_| 0),
         Cmd::Restore {
             path,

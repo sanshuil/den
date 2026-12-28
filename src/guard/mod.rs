@@ -5,6 +5,7 @@
 //! - analyze, lex, inline: the hook's static check of shell commands for
 //!   deletes the shim can't see
 //! - remember: "don't ask again" answers of the delete dialog
+//! - leftover: carry out blocked deletes later, when the user says so
 //! - audit: deletes.log
 //!
 //! Uses: session, recovery. Used by: agent.
@@ -13,6 +14,7 @@ pub mod analyze;
 pub mod audit;
 pub mod classify;
 pub mod inline;
+pub mod leftover;
 pub mod lex;
 pub mod remember;
 pub mod shim;

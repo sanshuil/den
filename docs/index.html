@@ -204,7 +204,9 @@ den worktree
 <span class="c"># agent 留下的本地分支，删了不丢提交的才清</span>
 den branch
 <span class="c"># 看一条命令会被怎么处理</span>
-den explain "git reset --hard"</pre>
+den explain "git reset --hard"
+<span class="c"># 补删之前被拦下的文件，会先弹窗确认</span>
+den clean --ended --blocked</pre>
     </div>
     <div>
       <h3>检查安装：<span class="mono">den doctor</span></h3>

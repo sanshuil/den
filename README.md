@@ -138,6 +138,7 @@ den restore path/to/file     # 从回收站恢复（找最近的那次）
 den restore --session <id> --all
 den restore --snapshot path/to/file [--force]   # 恢复成 session 开始时的样子
 den clean <id> | --older 3d | --ended
+den clean <id> | --older 3d | --ended  --blocked [--refused] [--dry-run]   # 补删当时被 den 拦下的文件
 den gc
 den check-delete <paths…>    # 只判断不删，输出 JSON
 den forget last              # 清掉弹窗里记住的选择，重新开始问
@@ -267,6 +268,11 @@ PreToolUse 不是对整条命令跑正则，而是先把命令解析一遍，只
 
   期限内，直接位于同一目录下的新建文件再批量删就不问了，照样进回收站。换目录会重新问，session 之前就有的文件永远会问。`den show` 列出记住的目录，`den forget <id>` 清掉。
 - 被拒绝时 agent 会收到一条提示：让用户自己删，或者把临时文件放到 `$TMPDIR`。
+- 被拦下的删除可以事后补做：`den clean <id> --blocked`（也支持 `--older 3d`、`--ended`），session 本身保留。
+  - 每次都弹窗确认，agent 自己运行也绕不过去；`--dry-run` 只列出来。
+  - 跳过：受保护的路径、任何 session 的项目目录、拦下之后又有改动的。弹窗问过而没批准的要加 `--refused`。
+  - 文件进一条新 session 记录的回收站，保留期从补删时重新算，用输出里的 `den restore --session … --all` 找回。
+  - 只能找到还没过期的 session：记录闲置超过 `session.expire`（默认 7 天）就被 gc 删了，想查更早的要调大它。
 - den 内部出任何错，一律按拒绝处理，绝不会退回去直接执行真的 `rm`。
 - 不在 session 里时，shim 完全透明。
 
