@@ -7,7 +7,8 @@
 //! - `den attach` gets them from a shell: `den init shell` installs a
 //!   snippet into zsh's startup files that recognises an agent by an env var
 //!   it gives its shells (`[agents.<name>] key_env`), so an agent with no hook
-//!   API at all (Alma's built-in Bash, …) is guarded by config alone.
+//!   API at all (Alma's built-in Bash, …) or one den doesn't hook
+//!   (Antigravity CLI) is guarded by config alone.
 //!
 //! `den attach` prints shell code for `eval`: the session env, or — when the
 //! command about to run deletes in a way the shim can't see and the user says

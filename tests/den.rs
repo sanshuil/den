@@ -532,6 +532,14 @@ fn shell_init_guards_an_agent_shell() {
         assert!(e.proj.join("old.txt").exists(), "pre-existing file deleted (login={login})");
         assert!(!e.proj.join("n.txt").exists());
     }
+    // Antigravity CLI: a subagent has its own conversation id, the root's session
+    let agy = |conv: &str| {
+        let script = format!("ANTIGRAVITY_CONVERSATION_ID={conv} ANTIGRAVITY_ROOT_CONVERSATION_ID=r1 /bin/zsh -c 'echo $DEN_SESSION'");
+        s(&zsh(&script, false, None).stdout)
+    };
+    let id = agy("r1");
+    assert!(id.trim().ends_with("-agy-r1"), "{id}");
+    assert_eq!(id, agy("sub"));
     // a delete the shim can't see never starts
     let o = zsh("find . -name old.txt -delete; echo ran", true, Some("t1"));
     assert_eq!(o.status.code(), Some(126), "{}", s(&o.stdout));

@@ -75,6 +75,11 @@ impl Config {
             AgentCfg { key_env: "CLAUDE_CODE_SESSION_ID".into(), pid_env: "CLAUDE_PID".into(), analyze: false },
         );
         t.insert("alma".to_string(), AgentCfg { key_env: "ALMA_THREAD_ID".into(), ..Default::default() });
+        // Antigravity CLI. The root id: its subagents work in the same session.
+        t.insert(
+            "agy".to_string(),
+            AgentCfg { key_env: "ANTIGRAVITY_ROOT_CONVERSATION_ID".into(), ..Default::default() },
+        );
         t.extend(self.agents.clone());
         t
     }
@@ -289,7 +294,8 @@ rewrite = true
 
 # Agents recognised from the shells they start (`den init shell`): no hook
 # API needed, just an env var that carries the agent's own session id.
-# Built in: claude ($CLAUDE_CODE_SESSION_ID), alma ($ALMA_THREAD_ID).
+# Built in: claude ($CLAUDE_CODE_SESSION_ID), alma ($ALMA_THREAD_ID),
+# agy (Antigravity CLI, $ANTIGRAVITY_ROOT_CONVERSATION_ID).
 # [agents.myagent]
 # key_env = "MYAGENT_SESSION_ID"
 # pid_env = ""       # var with the agent's pid, if it runs one process per session

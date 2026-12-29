@@ -34,7 +34,7 @@ macOS 直接下载编译好的通用二进制（Apple 芯片和 Intel 都能用�
 | config | `~/.config/den/config.toml`：已有就保留 | 总是 |
 | shims | `~/.den/shims/{rm,rmdir,unlink,git,mktemp}`，只在 den session 里生效 | 总是 |
 | `claude` | `~/.claude/settings.json` 加三个 hook，已有的 hook 不动 | 装了 Claude Code |
-| `shell` | `~/.zshenv`、`~/.zprofile` 末尾各加一行；没有 hook 接口的 agent（如 Alma）靠它接入 | 有 zsh |
+| `shell` | `~/.zshenv`、`~/.zprofile` 末尾各加一行；不走 hook 的 agent（Alma、Antigravity CLI）靠它接入 | 有 zsh |
 | `skill` | 给 agent 看的 `SKILL.md`：magpie 已接管时更新 magpie Library 里那份，否则写到 `~/.agents/skills/den`（没装 magpie 时再写一份到 `~/.claude/skills/den`） | 总是 |
 
 </details>
@@ -94,7 +94,7 @@ den 的 session 由 `(agent, agent 自己的会话 id)` 确定。知道这两样
 | 入口 | 怎么拿到这两样 | 适用 |
 |---|---|---|
 | `den hook claude` | hook 的 JSON | Claude Code |
-| `den attach`（shell 片段调用） | agent 给它的 shell 带的环境变量 | 没有 hook 接口的 agent：Alma 内置的 Bash 等 |
+| `den attach`（shell 片段调用） | agent 给它的 shell 带的环境变量 | 不走 hook 的 agent：Alma 内置的 Bash、Antigravity CLI（`agy`）等 |
 | `den run -- <agent>` | den 自己启动 agent | 其余 |
 
 ```bash
@@ -104,7 +104,7 @@ den init shell --uninstall
 
 片段只做几次 `[ -n "$VAR" ]`，认出 agent 才调用 den（实测每个 shell 多约 4ms），普通终端不受影响。认出之后这个 shell 拿到 session 的 `TMPDIR` 和 shim；它要执行的命令（`$ZSH_EXECUTION_STRING`）也会过一遍和 hook 相同的分析，shim 看不到的删除由 den 自己弹确认框，拒绝或超时则命令不执行（退出码 126）。
 
-内置认识 `claude`（`$CLAUDE_CODE_SESSION_ID`，它的命令分析交给 hook，不重复问）和 `alma`（`$ALMA_THREAD_ID`，一个对话一个 session）。加一个 agent 只要配置（`den config --edit` 保存后自动生效；手改的话重跑 `den init shell`）：
+内置认识 `claude`（`$CLAUDE_CODE_SESSION_ID`，它的命令分析交给 hook，不重复问）、`alma`（`$ALMA_THREAD_ID`，一个对话一个 session）和 `agy`（Antigravity CLI，`$ANTIGRAVITY_ROOT_CONVERSATION_ID`，子 agent 和主对话共用一个 session）。加一个 agent 只要配置（`den config --edit` 保存后自动生效；手改的话重跑 `den init shell`）：
 
 ```toml
 [agents.myagent]
@@ -113,7 +113,7 @@ pid_env = ""                     # agent 一个会话一个进程时，带它 pi
 analyze = true                   # 是否分析命令
 ```
 
-没有自己进程的 session（宿主程序常驻，比如 Alma）没有"结束"这一刻，`den ls` 里显示 active / idle，只按闲置时间回收。
+不知道 agent 进程的 session（Alma、`agy`）没有"结束"这一刻，`den ls` 里显示 active / idle，只按闲置时间回收。
 
 **其他 agent**（Codex、aider、Kiro CLI……）如果它启动的 shell 里没有可识别的变量，用包装的方式：
 

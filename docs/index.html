@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>den：给 AI agent 的 session 临时目录和删除守卫</title>
-<meta name="description" content="den 给 Claude Code、Alma 等 AI agent 的每个 session 一个独立的临时目录，并在它删除文件前先判断：放行、进回收站、弹窗确认或拒绝。">
+<meta name="description" content="den 给 Claude Code、Antigravity CLI、Alma 等 AI agent 的每个 session 一个独立的临时目录，并在它删除文件前先判断：放行、进回收站、弹窗确认或拒绝。">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M4 27V15a12 12 0 0 1 24 0v12h-9v-8a3 3 0 0 0-6 0v8z' fill='%23c2410c'/></svg>">
 <style>
 :root {
@@ -172,6 +172,7 @@ footer { border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--m
     <tbody>
       <tr><td>Claude Code</td><td>它自己的 hook（SessionStart、UserPromptSubmit、PreToolUse、SessionEnd）</td><td>不用做，照常用 <code>claude</code></td></tr>
       <tr><td>Alma</td><td>它启动的 zsh，靠环境变量识别</td><td>不用做</td></tr>
+      <tr><td>Antigravity CLI（<code>agy</code>）</td><td>同上</td><td>不用做，照常用 <code>agy</code></td></tr>
       <tr><td>shell 里带会话 id 变量的其他 agent</td><td>同上</td><td>在配置里加两行 <code>[agents.名字]</code></td></tr>
       <tr><td>其余（Codex、aider 等）</td><td>由 den 启动</td><td><code>den run -- codex</code></td></tr>
     </tbody>
@@ -214,7 +215,7 @@ den clean --ended --blocked</pre>
 <span class="g">ok </span> config  ~/.config/den/config.toml
 <span class="g">ok </span> shims   ~/.den/shims (rm rmdir unlink git mktemp)
 <span class="g">ok </span> claude  SessionStart, UserPromptSubmit, PreToolUse(Bash), SessionEnd in ~/.claude/settings.json
-<span class="g">ok </span> shell   zsh, agents: alma, claude
+<span class="g">ok </span> shell   zsh, agents: agy, alma, claude
 <span class="g">ok </span> skill   ~/.agents/skills/den, ~/.claude/skills/den</pre>
       <ul class="plain">
         <li>有 <code>!!</code> 的项重跑 <code>den init</code> 修复。</li>
